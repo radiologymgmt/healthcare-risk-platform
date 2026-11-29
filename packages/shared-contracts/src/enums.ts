@@ -37,6 +37,7 @@ export const QuestionInputTypeSchema = z.enum([
   "boolean",
   "number",
   "select",
+  "multiselect",
   "date",
   "pedigree_array",
   "lab_numeric",

@@ -211,6 +211,12 @@ export function createApp(
           if (!data_source && !include_ehr_only && q.data_source === "EHR_LAB") {
             return false;
           }
+          if (
+            !include_ehr_only &&
+            (q.display_conditions as Record<string, unknown> | null)?.auto_derived_from_parent === true
+          ) {
+            return false;
+          }
           if (!matchesDemographicConditions(q.display_conditions ?? {}, sex_at_birth, age)) {
             return false;
           }
@@ -453,9 +459,10 @@ export function createApp(
             });
           }
 
-          // 7. Create or update provider workqueue item if any pathway triggered
+          // 7. Always create or update provider workqueue item for clinician verification
           let workqueueItemId: string | null = null;
-          if (outcome.workqueue_priority) {
+          const wqPriority = outcome.workqueue_priority ?? "STANDARD";
+          {
             const existingWq = await client.query<{ id: string }>(
               `SELECT id FROM workqueue_items WHERE session_id = $1 LIMIT 1`,
               [sessionId],
@@ -469,7 +476,7 @@ export function createApp(
                 SET priority = $1, updated_at = NOW()
                 WHERE id = $2
                 `,
-                [outcome.workqueue_priority, workqueueItemId],
+                [wqPriority, workqueueItemId],
               );
             } else {
               const wqInsert = await client.query<{ id: string }>(
@@ -478,7 +485,7 @@ export function createApp(
                 VALUES ($1, $2, $3, 'CONTACT_PENDING')
                 RETURNING id
                 `,
-                [session.patient_id, sessionId, outcome.workqueue_priority],
+                [session.patient_id, sessionId, wqPriority],
               );
               workqueueItemId = wqInsert.rows[0]!.id;
             }

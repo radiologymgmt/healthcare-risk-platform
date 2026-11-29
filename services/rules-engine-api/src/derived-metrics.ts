@@ -1,4 +1,8 @@
-import type { SexAtBirth } from "@healthcare/shared-contracts";
+import {
+  deriveCancerAndPedigreeAnswers,
+  isReviewWithClinicianValue,
+  type SexAtBirth,
+} from "@healthcare/shared-contracts";
 
 export interface PatientDemographics {
   dob: string | Date;
@@ -93,80 +97,18 @@ export function calculateAgeYears(dob: string | Date, referenceDate: Date = new 
 }
 
 /**
- * Normalizes optional structured pedigree_array entries into scalar summary counts
- * when explicit counts were not separately provided.
+ * Sanitizes 'REVIEW_WITH_CLINICIAN' sentinel answers and normalizes structured
+ * personal cancer multi-selections + family pedigree entries into scalar counts,
+ * youngest diagnosis ages, generations affected, and legacy boolean keys.
  */
 export function enrichAnswersFromPedigree(answers: AnswerMap): AnswerMap {
-  const enriched: AnswerMap = { ...answers };
-  const pedigree = answers.family_cancer_pedigree;
-  if (!Array.isArray(pedigree)) return enriched;
-
-  let firstDegBreast = 0;
-  let firstDegOvarian = 0;
-  let firstDegCrc = 0;
-  let firstDegPancreatic = 0;
-  let firstDegGastric = 0;
-  let youngestBreast: number | null = null;
-  let youngestCrc: number | null = null;
-
-  for (const raw of pedigree) {
-    if (!raw || typeof raw !== "object") continue;
-    const entry = raw as PedigreeEntry;
-    const cancer = (entry.cancer_type ?? "").toLowerCase();
-    const relation = (entry.relation ?? "").toLowerCase();
-    const isFirstDegree =
-      entry.degree === 1 ||
-      ["mother", "father", "sister", "brother", "daughter", "son", "parent", "sibling"].includes(
-        relation,
-      );
-    const diagAge = num(entry.age_at_diagnosis);
-
-    if (cancer.includes("breast")) {
-      if (isFirstDegree) firstDegBreast += 1;
-      if (diagAge !== null && (youngestBreast === null || diagAge < youngestBreast)) {
-        youngestBreast = diagAge;
-      }
-    }
-    if (cancer.includes("ovarian") && isFirstDegree) {
-      firstDegOvarian += 1;
-    }
-    if (cancer.includes("colon") || cancer.includes("colorectal") || cancer.includes("endometrial")) {
-      if (isFirstDegree) firstDegCrc += 1;
-      if (diagAge !== null && (youngestCrc === null || diagAge < youngestCrc)) {
-        youngestCrc = diagAge;
-      }
-    }
-    if (cancer.includes("pancrea") && isFirstDegree) {
-      firstDegPancreatic += 1;
-    }
-    if (cancer.includes("gastric") || cancer.includes("stomach")) {
-      firstDegGastric += 1;
-    }
+  const sanitized: AnswerMap = {};
+  for (const [k, v] of Object.entries(answers)) {
+    if (isReviewWithClinicianValue(v)) continue;
+    sanitized[k] = v;
   }
 
-  if (num(enriched.first_degree_breast_cancer_count) === null && firstDegBreast > 0) {
-    enriched.first_degree_breast_cancer_count = firstDegBreast;
-  }
-  if (num(enriched.first_degree_ovarian_cancer_count) === null && firstDegOvarian > 0) {
-    enriched.first_degree_ovarian_cancer_count = firstDegOvarian;
-  }
-  if (num(enriched.first_degree_crc_count) === null && firstDegCrc > 0) {
-    enriched.first_degree_crc_count = firstDegCrc;
-  }
-  if (num(enriched.first_degree_pancreatic_cancer_count) === null && firstDegPancreatic > 0) {
-    enriched.first_degree_pancreatic_cancer_count = firstDegPancreatic;
-  }
-  if (num(enriched.first_degree_gastric_cancer_count) === null && firstDegGastric > 0) {
-    enriched.first_degree_gastric_cancer_count = firstDegGastric;
-  }
-  if (num(enriched.youngest_family_breast_cancer_age) === null && youngestBreast !== null) {
-    enriched.youngest_family_breast_cancer_age = youngestBreast;
-  }
-  if (num(enriched.youngest_family_crc_age) === null && youngestCrc !== null) {
-    enriched.youngest_family_crc_age = youngestCrc;
-  }
-
-  return enriched;
+  return deriveCancerAndPedigreeAnswers(sanitized);
 }
 
 /**

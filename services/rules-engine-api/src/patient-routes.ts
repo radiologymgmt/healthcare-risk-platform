@@ -8,8 +8,34 @@ import {
   type HipaaLogger,
 } from "@healthcare/shared-contracts";
 import { evaluateClinicalRules, type ClinicalRuleRecord } from "./evaluator.js";
+import { calculateAgeYears } from "./derived-metrics.js";
 import { writeAuditLog } from "./audit.js";
 import { isDemoModeEnabled } from "./demo-mode.js";
+
+const CallbackRequestSchema = z.object({
+  patient_id: z.string().uuid(),
+  workqueue_item_id: z.string().uuid().nullable().optional(),
+  callback_phone: z.string().min(7).max(30),
+  preferred_window: z.enum(["MORNING", "AFTERNOON", "EVENING", "ANYTIME"]).default("ANYTIME"),
+  notes: z.string().max(400).optional(),
+});
+
+const DemoSeedSchema = z
+  .object({
+    preset: z
+      .enum(["female_54_prepop", "male_63_prepop", "female_42_blank", "male_56_blank", "custom"])
+      .optional(),
+    first_name: z.string().min(1).max(80).optional(),
+    last_name: z.string().min(1).max(80).optional(),
+    dob: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional(),
+    sex_at_birth: SexAtBirthSchema.optional(),
+    zip_code: z.string().min(5).max(15).optional(),
+    prepopulate_data: z.boolean().optional(),
+  })
+  .optional();
 
 const PatientConsentPayloadSchema = z.object({
   consent_version: z.string().min(1).max(32).default("v1.0"),
@@ -614,6 +640,74 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
     }
   });
 
+  // Request a Care Coordinator Callback to schedule appointment
+  router.post(
+    "/appointments/callback-request",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const parsed = CallbackRequestSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res
+            .status(400)
+            .json({ error: "Invalid callback request", details: parsed.error.flatten() });
+          return;
+        }
+        const d = parsed.data;
+        const windowLabel: Record<string, string> = {
+          MORNING: "Morning (8 AM - 12 PM)",
+          AFTERNOON: "Afternoon (12 PM - 5 PM)",
+          EVENING: "Evening (5 PM - 7 PM)",
+          ANYTIME: "Anytime during business hours",
+        };
+        const noteLine = `[COORDINATOR CALLBACK REQUESTED] Phone: ${d.callback_phone.trim()} · Preferred Window: ${windowLabel[d.preferred_window] ?? d.preferred_window}${d.notes ? ` · Note: ${d.notes.trim()}` : ""}`;
+
+        await pool.query(
+          `UPDATE patients SET phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE id = $1`,
+          [d.patient_id, d.callback_phone.trim()],
+        );
+
+        let wqId = d.workqueue_item_id ?? null;
+        if (!wqId) {
+          const wqLookup = await pool.query<{ id: string }>(
+            `SELECT id FROM workqueue_items WHERE patient_id = $1 ORDER BY created_at DESC LIMIT 1`,
+            [d.patient_id],
+          );
+          wqId = wqLookup.rows[0]?.id ?? null;
+        }
+
+        if (wqId) {
+          await pool.query(
+            `UPDATE workqueue_items
+             SET status = CASE WHEN status = 'NEW' THEN 'CONTACT_PENDING' ELSE status END,
+                 notes = CASE WHEN notes IS NULL OR notes = '' THEN $2 ELSE notes || E'\n' || $2 END,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [wqId, noteLine],
+          );
+        }
+
+        await writeAuditLog(pool, {
+          actor_id: `PATIENT:${d.patient_id}`,
+          actor_role: "PATIENT",
+          action: "REQUEST_COORDINATOR_CALLBACK",
+          resource_type: "workqueue_item",
+          resource_id: wqId ?? d.patient_id,
+          ip_address: extractIp(req),
+          metadata: { preferred_window: d.preferred_window },
+        });
+
+        res.status(201).json({
+          requested: true,
+          workqueue_item_id: wqId,
+          preferred_window: windowLabel[d.preferred_window] ?? d.preferred_window,
+          reference_id: `CB-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   // =========================================================================
   // COMPONENT 4: TOKENIZED MAGIC-LINK MOBILE REVIEW & CONFIRM
   // =========================================================================
@@ -781,10 +875,22 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
         return;
       }
 
-      const [mlRes, itemsRes] = await Promise.all([
+      const [mlRes, patRes, itemsRes, questionsRes] = await Promise.all([
         pool.query<{ used_at: Date | null }>(`SELECT used_at FROM magic_links WHERE id = $1`, [
           claims.ml_id,
         ]),
+        pool.query<{
+          id: string;
+          first_name: string;
+          last_name: string;
+          dob: Date | string;
+          sex_at_birth: string | null;
+          zip_code: string | null;
+          phone: string | null;
+        }>(
+          `SELECT id, first_name, last_name, dob, sex_at_birth, zip_code, phone FROM patients WHERE id = $1`,
+          [claims.pid],
+        ),
         pool.query(
           `
           SELECT
@@ -798,6 +904,7 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
             q.helper_tooltip,
             q.input_type,
             q.options_json,
+            q.data_source,
             d.document_category
           FROM assessment_responses r
           INNER JOIN questions q ON q.question_key = r.question_key
@@ -807,12 +914,56 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           `,
           [claims.sid],
         ),
+        pool.query<{
+          id: string;
+          question_key: string;
+          domain: string;
+          label_plain_english: string;
+          helper_tooltip: string | null;
+          input_type: string;
+          options_json: unknown[];
+          data_source: string;
+          is_knockout_gate: boolean;
+          display_conditions: Record<string, unknown>;
+          sort_order: number;
+        }>(
+          `
+          SELECT
+            id, question_key, domain, label_plain_english, helper_tooltip,
+            input_type, options_json, data_source, is_knockout_gate,
+            display_conditions, sort_order
+          FROM questions
+          WHERE is_active = TRUE
+            AND domain IN ('Demographics','Acute','Oncology','Pulmonology','Urology','OBGYN','Cardio','Neurology','Sleep','Bone','Hematology')
+          ORDER BY sort_order ASC, question_key ASC
+          `,
+        ),
       ]);
 
       if (mlRes.rowCount === 0 || mlRes.rows[0]!.used_at !== null) {
         res.status(401).json({ error: "Magic-link session is no longer active" });
         return;
       }
+
+      const patRow = patRes.rows[0]!;
+      const dobIso =
+        patRow.dob instanceof Date ? patRow.dob.toISOString().slice(0, 10) : String(patRow.dob).slice(0, 10);
+      const patientAge = calculateAgeYears(dobIso);
+      const prepopKeys = new Set(itemsRes.rows.map((r) => r.question_key as string));
+
+      // Filter patient-facing questions by demographics & omit EHR_LAB unless pre-populated
+      const filteredQuestions = questionsRes.rows.filter((q) => {
+        const cond = q.display_conditions ?? {};
+        if (cond.auto_derived_from_parent === true) return false;
+        if (q.data_source === "EHR_LAB" && !prepopKeys.has(q.question_key)) return false;
+        if (patRow.sex_at_birth && cond.sex_at_birth !== undefined) {
+          const allowed = Array.isArray(cond.sex_at_birth) ? cond.sex_at_birth : [cond.sex_at_birth];
+          if (!allowed.includes(patRow.sex_at_birth)) return false;
+        }
+        if (typeof cond.min_age === "number" && patientAge < cond.min_age) return false;
+        if (typeof cond.max_age === "number" && patientAge > cond.max_age) return false;
+        return true;
+      });
 
       await writeAuditLog(pool, {
         actor_id: `PATIENT:${claims.pid}`,
@@ -821,15 +972,27 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
         resource_type: "assessment_session",
         resource_id: claims.sid,
         ip_address: extractIp(req),
-        metadata: { item_count: itemsRes.rowCount },
+        metadata: { item_count: itemsRes.rowCount, question_count: filteredQuestions.length },
       });
 
       res.json({
         session_id: claims.sid,
+        patient: {
+          id: patRow.id,
+          first_name: patRow.first_name,
+          last_name: patRow.last_name,
+          dob: dobIso,
+          age: patientAge,
+          sex_at_birth: patRow.sex_at_birth ?? "Unknown",
+          zip_code: patRow.zip_code ?? "",
+          phone: patRow.phone ?? "",
+        },
+        has_prepopulated_data: itemsRes.rows.length > 0,
         items: itemsRes.rows.map((r) => ({
           ...r,
           confidence_score: r.confidence_score !== null ? Number(r.confidence_score) : null,
         })),
+        questions: filteredQuestions,
       });
     } catch (err) {
       next(err);
@@ -838,8 +1001,8 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
 
   /**
    * POST /api/v1/magic-link/confirm
-   * Saves patient-confirmed/edited answers (`PATIENT_CONFIRMED_AI` / `PATIENT_ENTERED`),
-   * marks the single-use magic link used, and evaluates all 54 clinical rules.
+   * Saves patient-confirmed/edited/answered items (`PATIENT_CONFIRMED_AI` / `PATIENT_ENTERED`),
+   * marks the single-use magic link used, and evaluates all 69 clinical rules for clinician review.
    */
   router.post("/magic-link/confirm", async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -871,7 +1034,13 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           return;
         }
 
+        const validKeysRes = await client.query<{ question_key: string }>(
+          `SELECT question_key FROM questions WHERE is_active = TRUE`,
+        );
+        const validKeys = new Set(validKeysRes.rows.map((r) => r.question_key));
+
         for (const item of parsed.data.confirmations) {
+          if (!validKeys.has(item.question_key)) continue;
           const nextProvenance = item.confirmed_as_parsed
             ? "PATIENT_CONFIRMED_AI"
             : "PATIENT_ENTERED";
@@ -896,7 +1065,7 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           );
         }
 
-        // Load patient + merged answers + active rules and run 54-rule evaluation
+        // Load patient + merged answers + active rules and run 69-rule clinician evaluation
         const patRes = await client.query<{ dob: Date | string; sex_at_birth: string | null }>(
           `SELECT dob, sex_at_birth FROM patients WHERE id = $1`,
           [claims.pid],
@@ -954,22 +1123,25 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           );
         }
 
-        if (outcome.workqueue_priority) {
-          const existingWq = await client.query<{ id: string }>(
-            `SELECT id FROM workqueue_items WHERE session_id = $1 LIMIT 1`,
-            [claims.sid],
+        // Always create or update a workqueue_items row so the clinician reviews & schedules
+        const wqPriority = outcome.workqueue_priority ?? "STANDARD";
+        const existingWq = await client.query<{ id: string }>(
+          `SELECT id FROM workqueue_items WHERE session_id = $1 LIMIT 1`,
+          [claims.sid],
+        );
+        let workqueueItemId: string;
+        if (existingWq.rowCount && existingWq.rowCount > 0) {
+          workqueueItemId = existingWq.rows[0]!.id;
+          await client.query(
+            `UPDATE workqueue_items SET priority = $1, updated_at = NOW() WHERE id = $2`,
+            [wqPriority, workqueueItemId],
           );
-          if (existingWq.rowCount && existingWq.rowCount > 0) {
-            await client.query(
-              `UPDATE workqueue_items SET priority = $1, updated_at = NOW() WHERE id = $2`,
-              [outcome.workqueue_priority, existingWq.rows[0]!.id],
-            );
-          } else {
-            await client.query(
-              `INSERT INTO workqueue_items (patient_id, session_id, priority, status) VALUES ($1, $2, $3, 'NEW')`,
-              [claims.pid, claims.sid, outcome.workqueue_priority],
-            );
-          }
+        } else {
+          const insWq = await client.query<{ id: string }>(
+            `INSERT INTO workqueue_items (patient_id, session_id, priority, status) VALUES ($1, $2, $3, 'CONTACT_PENDING') RETURNING id`,
+            [claims.pid, claims.sid, wqPriority],
+          );
+          workqueueItemId = insWq.rows[0]!.id;
         }
 
         await client.query(
@@ -996,7 +1168,10 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
 
         res.json({
           completed: true,
+          submitted_for_clinician_verification: true,
+          patient_id: claims.pid,
           session_id: claims.sid,
+          workqueue_item_id: workqueueItemId,
           triggered_count: outcome.triggered_pathways.length,
           highest_acuity: outcome.highest_acuity,
           workqueue_priority: outcome.workqueue_priority,
@@ -1018,7 +1193,7 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
     }
   });
 
-  // Dev/Synthetic demo helper (non-production only) to generate a synthetic patient + AI pre-populated session + magic link
+  // Dev/Synthetic demo helper (non-production only) to generate different demographic patients with or without pre-populated data
   router.post(
     "/magic-link/demo-seed",
     async (req: Request, res: Response, next: NextFunction) => {
@@ -1027,6 +1202,64 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
         return;
       }
       try {
+        const parsedBody = DemoSeedSchema.safeParse(req.body ?? {});
+        const cfg = parsedBody.success ? (parsedBody.data ?? {}) : {};
+        const preset = cfg.preset ?? "female_54_prepop";
+
+        const PRESETS: Record<
+          string,
+          {
+            first_name: string;
+            last_name: string;
+            dob: string;
+            sex_at_birth: "Female" | "Male";
+            zip_code: string;
+            prepopulate_data: boolean;
+          }
+        > = {
+          female_54_prepop: {
+            first_name: "Claire",
+            last_name: "Bennett",
+            dob: "1972-04-15",
+            sex_at_birth: "Female",
+            zip_code: "10021",
+            prepopulate_data: true,
+          },
+          male_63_prepop: {
+            first_name: "Marcus",
+            last_name: "Vance",
+            dob: "1963-09-10",
+            sex_at_birth: "Male",
+            zip_code: "11743",
+            prepopulate_data: true,
+          },
+          female_42_blank: {
+            first_name: "Elena",
+            last_name: "Morales",
+            dob: "1984-06-22",
+            sex_at_birth: "Female",
+            zip_code: "11530",
+            prepopulate_data: false,
+          },
+          male_56_blank: {
+            first_name: "David",
+            last_name: "Park",
+            dob: "1970-11-03",
+            sex_at_birth: "Male",
+            zip_code: "10019",
+            prepopulate_data: false,
+          },
+        };
+
+        const base = PRESETS[preset] ?? PRESETS.female_54_prepop!;
+        const firstName = cfg.first_name?.trim() || base.first_name;
+        const lastName = cfg.last_name?.trim() || base.last_name;
+        const dob = cfg.dob || base.dob;
+        const sexAtBirth = cfg.sex_at_birth || base.sex_at_birth;
+        const zipCode = cfg.zip_code?.trim().slice(0, 10) || base.zip_code;
+        const prepopulateData =
+          cfg.prepopulate_data !== undefined ? cfg.prepopulate_data : base.prepopulate_data;
+
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
@@ -1034,77 +1267,179 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           const pRes = await client.query<{ id: string }>(
             `
             INSERT INTO patients (mrn, first_name, last_name, dob, sex_at_birth, zip_code)
-            VALUES ($1, 'Synthetic', 'MobileReview', '1962-04-15', 'Female', '94107')
+            VALUES ($1, $2, $3, $4::date, $5, $6)
             RETURNING id
             `,
-            [mrn],
+            [mrn, firstName, lastName, dob, sexAtBirth, zipCode],
           );
           const patientId = pRes.rows[0]!.id;
-
-          const docRes = await client.query<{ id: string }>(
-            `
-            INSERT INTO clinical_documents (patient_id, source_type, document_category, gcs_uri, parsed_status)
-            VALUES ($1, 'FOLDER_PDF', 'VISIT_NOTE', 'gs://synthetic-demo/visit-note.pdf', 'PARSED')
-            RETURNING id
-            `,
-            [patientId],
-          );
-          const docId = docRes.rows[0]!.id;
 
           const sRes = await client.query<{ id: string }>(
             `
             INSERT INTO assessment_sessions (patient_id, channel, status)
-            VALUES ($1, 'MOBILE_MAGIC_LINK', 'PREPOPULATED')
+            VALUES ($1, 'MOBILE_MAGIC_LINK', $2)
             RETURNING id
             `,
-            [patientId],
+            [patientId, prepopulateData ? "PREPOPULATED" : "IN_PROGRESS"],
           );
           const sessionId = sRes.rows[0]!.id;
 
-          const prePop = [
-            {
-              key: "smoking_status",
-              val: "former",
-              conf: 0.96,
-              excerpt: "Patient is a former smoker who quit 6 years ago.",
-            },
-            {
-              key: "pack_years",
-              val: 24,
-              conf: 0.94,
-              excerpt: "Documented 24 pack-year smoking history in pulmonary note.",
-            },
-            {
-              key: "years_since_quit_smoking",
-              val: 6,
-              conf: 0.93,
-              excerpt: "Quit smoking 6 years ago following primary care counseling.",
-            },
-            {
-              key: "first_degree_breast_cancer_count",
-              val: 1,
-              conf: 0.91,
-              excerpt: "Family history notable for mother diagnosed with breast cancer at age 46.",
-            },
-            {
-              key: "has_hypertension",
-              val: true,
-              conf: 0.97,
-              excerpt: "Active problem list: Essential hypertension, controlled on lisinopril.",
-            },
-          ];
-
-          for (const item of prePop) {
-            await client.query(
+          if (prepopulateData) {
+            const docRes = await client.query<{ id: string }>(
               `
-              INSERT INTO assessment_responses (
-                session_id, patient_id, question_key, answer_value, provenance,
-                confidence_score, source_document_id, source_excerpt
-              )
-              VALUES ($1, $2, $3, $4::jsonb, 'AI_PARSED', $5, $6, $7)
+              INSERT INTO clinical_documents (patient_id, source_type, document_category, gcs_uri, parsed_status)
+              VALUES ($1, 'FOLDER_PDF', 'VISIT_NOTE', 'gs://synthetic-demo/visit-note.pdf', 'PARSED')
+              RETURNING id
               `,
-              [sessionId, patientId, item.key, JSON.stringify(item.val), item.conf, docId, item.excerpt],
+              [patientId],
             );
+            const docId = docRes.rows[0]!.id;
+
+            const prePop: Array<{
+              key: string;
+              val: unknown;
+              prov: "AI_PARSED" | "EHR_LAB_IMPORT";
+              conf: number;
+              excerpt: string;
+            }> =
+              sexAtBirth === "Male"
+                ? [
+                    {
+                      key: "height_cm",
+                      val: 177.8,
+                      prov: "AI_PARSED",
+                      conf: 0.98,
+                      excerpt: "Recorded office vitals: Height 5 ft 10 in.",
+                    },
+                    {
+                      key: "weight_kg",
+                      val: 93.4,
+                      prov: "AI_PARSED",
+                      conf: 0.98,
+                      excerpt: "Recorded office vitals: Weight 206 lbs.",
+                    },
+                    {
+                      key: "smoking_status",
+                      val: "former",
+                      prov: "AI_PARSED",
+                      conf: 0.96,
+                      excerpt: "Former smoker — quit 5 years ago (26 pack-year history).",
+                    },
+                    {
+                      key: "pack_years",
+                      val: 26,
+                      prov: "AI_PARSED",
+                      conf: 0.94,
+                      excerpt: "Documented 26 pack-year smoking history in primary care note.",
+                    },
+                    {
+                      key: "has_hypertension",
+                      val: true,
+                      prov: "AI_PARSED",
+                      conf: 0.97,
+                      excerpt: "Active problem list: Essential hypertension, on losartan 50 mg.",
+                    },
+                    {
+                      key: "lab_psa_ng_ml",
+                      val: 4.8,
+                      prov: "EHR_LAB_IMPORT",
+                      conf: 0.99,
+                      excerpt: "Quest Diagnostics Lab Report: Total PSA 4.8 ng/mL (Ref 0.0–4.0).",
+                    },
+                    {
+                      key: "lab_hba1c_percent",
+                      val: 6.9,
+                      prov: "EHR_LAB_IMPORT",
+                      conf: 0.99,
+                      excerpt: "Quest Diagnostics Lab Report: Hemoglobin A1c 6.9% (Ref 4.0–5.6).",
+                    },
+                  ]
+                : [
+                    {
+                      key: "height_cm",
+                      val: 165.1,
+                      prov: "AI_PARSED",
+                      conf: 0.98,
+                      excerpt: "Recorded office vitals: Height 5 ft 5 in.",
+                    },
+                    {
+                      key: "weight_kg",
+                      val: 68.0,
+                      prov: "AI_PARSED",
+                      conf: 0.98,
+                      excerpt: "Recorded office vitals: Weight 150 lbs.",
+                    },
+                    {
+                      key: "smoking_status",
+                      val: "former",
+                      prov: "AI_PARSED",
+                      conf: 0.96,
+                      excerpt: "Patient is a former smoker who quit 6 years ago.",
+                    },
+                    {
+                      key: "pack_years",
+                      val: 24,
+                      prov: "AI_PARSED",
+                      conf: 0.94,
+                      excerpt: "Documented 24 pack-year smoking history in pulmonary note.",
+                    },
+                    {
+                      key: "has_any_family_cancer_history",
+                      val: true,
+                      prov: "AI_PARSED",
+                      conf: 0.95,
+                      excerpt: "Family history notable for mother diagnosed with breast cancer at age 44.",
+                    },
+                    {
+                      key: "family_cancer_pedigree",
+                      val: [{ relation: "mother", degree: 1, cancer_type: "breast", age_at_diagnosis: 44 }],
+                      prov: "AI_PARSED",
+                      conf: 0.94,
+                      excerpt: "Mother diagnosed with breast cancer at age 44.",
+                    },
+                    {
+                      key: "breast_density_birads",
+                      val: "C",
+                      prov: "EHR_LAB_IMPORT",
+                      conf: 0.98,
+                      excerpt: "Prior Mammogram Report: Heterogeneously dense breast tissue (Category C).",
+                    },
+                    {
+                      key: "has_hypertension",
+                      val: true,
+                      prov: "AI_PARSED",
+                      conf: 0.97,
+                      excerpt: "Active problem list: Essential hypertension, controlled on lisinopril.",
+                    },
+                  ];
+
+            const validKeysRes = await client.query<{ question_key: string }>(
+              `SELECT question_key FROM questions WHERE is_active = TRUE`,
+            );
+            const validKeys = new Set(validKeysRes.rows.map((r) => r.question_key));
+
+            for (const item of prePop) {
+              if (!validKeys.has(item.key)) continue;
+              await client.query(
+                `
+                INSERT INTO assessment_responses (
+                  session_id, patient_id, question_key, answer_value, provenance,
+                  confidence_score, source_document_id, source_excerpt
+                )
+                VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
+                `,
+                [
+                  sessionId,
+                  patientId,
+                  item.key,
+                  JSON.stringify(item.val),
+                  item.prov,
+                  item.conf,
+                  docId,
+                  item.excerpt,
+                ],
+              );
+            }
           }
 
           const rawToken = crypto.randomBytes(32).toString("base64url");
@@ -1119,8 +1454,11 @@ export function createPatientAndMagicLinkRouter(pool: Pool, logger: HipaaLogger)
           await client.query("COMMIT");
           res.status(201).json({
             token: rawToken,
-            synthetic_dob: "1962-04-15",
-            synthetic_zip: "94107",
+            patient_name: `${firstName} ${lastName}`,
+            sex_at_birth: sexAtBirth,
+            prepopulated: prepopulateData,
+            synthetic_dob: dob,
+            synthetic_zip: zipCode,
             session_id: sessionId,
           });
         } catch (err) {

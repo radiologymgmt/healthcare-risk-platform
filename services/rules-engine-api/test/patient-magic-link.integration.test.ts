@@ -185,4 +185,123 @@ describe("Component 3 & 4 API Integration Tests (Stedi Eligibility, Scheduling, 
       .send({ token, dob: "1962-04-15", zip_code: "94107" });
     expect(replayRes.status).toBe(401);
   });
+
+  it("supports multi-demographic demo-seed (blank & pre-populated), EHR_LAB omission, cancer/pedigree auto-derivation, REVIEW_WITH_CLINICIAN safety, and coordinator callback", async () => {
+    const prevDemoMode = process.env.DEMO_MODE;
+    process.env.DEMO_MODE = "true";
+    const app = buildApp();
+
+    try {
+      // 1. Pre-populated Male 63 preset includes pre-populated EHR_LAB PSA card
+      const prepopSeed = await request(app).post("/api/v1/magic-link/demo-seed").send({
+        preset: "male_63_prepop",
+        first_name: "SyntheticPhase4",
+        last_name: "PrepopMale",
+      });
+      expect(prepopSeed.status).toBe(201);
+      expect(prepopSeed.body.prepopulated).toBe(true);
+
+      const prepopVerify = await request(app).post("/api/v1/magic-link/verify").send({
+        token: prepopSeed.body.token,
+        dob: prepopSeed.body.synthetic_dob,
+        zip_code: prepopSeed.body.synthetic_zip,
+      });
+      expect(prepopVerify.status).toBe(200);
+
+      const prepopSession = await request(app)
+        .get("/api/v1/magic-link/session")
+        .set("authorization", `Bearer ${prepopVerify.body.session_token}`);
+      expect(prepopSession.status).toBe(200);
+      expect(prepopSession.body.has_prepopulated_data).toBe(true);
+      expect(
+        prepopSession.body.items.some((i: { question_key: string }) => i.question_key === "lab_psa_ng_ml"),
+      ).toBe(true);
+
+      // 2. Fresh Blank Female 42 preset omits non-prepopulated EHR_LAB & auto-derived questions
+      const blankSeed = await request(app).post("/api/v1/magic-link/demo-seed").send({
+        preset: "female_42_blank",
+        first_name: "SyntheticPhase4",
+        last_name: "BlankFemale",
+      });
+      expect(blankSeed.status).toBe(201);
+      expect(blankSeed.body.prepopulated).toBe(false);
+
+      const blankVerify = await request(app).post("/api/v1/magic-link/verify").send({
+        token: blankSeed.body.token,
+        dob: blankSeed.body.synthetic_dob,
+        zip_code: blankSeed.body.synthetic_zip,
+      });
+      expect(blankVerify.status).toBe(200);
+
+      const blankSession = await request(app)
+        .get("/api/v1/magic-link/session")
+        .set("authorization", `Bearer ${blankVerify.body.session_token}`);
+      expect(blankSession.status).toBe(200);
+      expect(blankSession.body.has_prepopulated_data).toBe(false);
+      expect(blankSession.body.items).toHaveLength(0);
+
+      const blankKeys = new Set(
+        blankSession.body.questions.map((q: { question_key: string }) => q.question_key),
+      );
+      expect(blankKeys.has("has_any_personal_cancer_history")).toBe(true);
+      expect(blankKeys.has("personal_cancer_types_selected")).toBe(true);
+      expect(blankKeys.has("has_any_family_cancer_history")).toBe(true);
+      expect(blankKeys.has("family_cancer_pedigree")).toBe(true);
+      // Lab/clinical-exam-only omitted because not pre-populated
+      expect(blankKeys.has("systolic_bp_mmhg")).toBe(false);
+      expect(blankKeys.has("isth_bat_bleeding_score")).toBe(false);
+      expect(blankKeys.has("lab_ldl_mg_dl")).toBe(false);
+      // Auto-derived redundant family/personal questions omitted
+      expect(blankKeys.has("first_degree_breast_cancer_count")).toBe(false);
+      expect(blankKeys.has("has_personal_breast_cancer")).toBe(false);
+
+      // 3. Submit fresh answers with cancer multi-select, pedigree auto-fill, and REVIEW_WITH_CLINICIAN sentinel
+      const confirmRes = await request(app)
+        .post("/api/v1/magic-link/confirm")
+        .set("authorization", `Bearer ${blankVerify.body.session_token}`)
+        .send({
+          confirmations: [
+            { question_key: "height_cm", answer_value: 165.1, confirmed_as_parsed: false },
+            { question_key: "weight_kg", answer_value: 68.0, confirmed_as_parsed: false },
+            { question_key: "has_any_personal_cancer_history", answer_value: true, confirmed_as_parsed: false },
+            { question_key: "personal_cancer_types_selected", answer_value: ["breast"], confirmed_as_parsed: false },
+            { question_key: "has_any_family_cancer_history", answer_value: true, confirmed_as_parsed: false },
+            {
+              question_key: "family_cancer_pedigree",
+              answer_value: [{ relation: "mother", degree: 1, cancer_type: "breast", age_at_diagnosis: 42 }],
+              confirmed_as_parsed: false,
+            },
+            { question_key: "has_hypertension", answer_value: "REVIEW_WITH_CLINICIAN", confirmed_as_parsed: false },
+          ],
+        });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.body.submitted_for_clinician_verification).toBe(true);
+      expect(confirmRes.body.patient_id).toBeTruthy();
+      expect(confirmRes.body.workqueue_item_id).toBeTruthy();
+      // Auto-derived breast cancer family history triggers oncology risk evaluation without crashing on REVIEW_WITH_CLINICIAN
+      expect(confirmRes.body.triggered_count).toBeGreaterThan(0);
+
+      // 4. Request coordinator callback on the submitted patient
+      const cbRes = await request(app).post("/api/v1/appointments/callback-request").send({
+        patient_id: confirmRes.body.patient_id,
+        workqueue_item_id: confirmRes.body.workqueue_item_id,
+        callback_phone: "212-555-0194",
+        preferred_window: "AFTERNOON",
+        notes: "Prefer telehealth consult",
+      });
+      expect(cbRes.status).toBe(201);
+      expect(cbRes.body.requested).toBe(true);
+      expect(cbRes.body.reference_id).toMatch(/^CB-/);
+
+      const wqNotes = await pool.query<{ notes: string | null }>(
+        "SELECT notes FROM workqueue_items WHERE id = $1",
+        [confirmRes.body.workqueue_item_id],
+      );
+      expect(wqNotes.rows[0]!.notes).toContain("COORDINATOR CALLBACK REQUESTED");
+      expect(wqNotes.rows[0]!.notes).toContain("212-555-0194");
+    } finally {
+      if (prevDemoMode === undefined) delete process.env.DEMO_MODE;
+      else process.env.DEMO_MODE = prevDemoMode;
+    }
+  });
 });

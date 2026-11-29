@@ -19,10 +19,19 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Stethoscope,
   Trash2,
   Users,
 } from "lucide-react";
-import type { QuestionDto, SexAtBirth } from "@healthcare/shared-contracts";
+import {
+  CANCER_TYPE_OPTIONS,
+  FAMILY_RELATIVE_OPTIONS,
+  REVIEW_WITH_CLINICIAN_VALUE,
+  deriveCancerAndPedigreeAnswers,
+  isReviewWithClinicianValue,
+  type QuestionDto,
+  type SexAtBirth,
+} from "@healthcare/shared-contracts";
 import { computeAgeFromDob, getVisibleQuestions } from "@/lib/branching";
 
 const ACUTE_EMERGENCY_KEYS = new Set([
@@ -289,13 +298,20 @@ export function PatientIntakeFlow() {
   const [heightFeet, setHeightFeet] = useState<string>("");
   const [heightInches, setHeightInches] = useState<string>("");
   const [weightLbsInput, setWeightLbsInput] = useState<string>("");
-  const [collapsedTips, setCollapsedTips] = useState<Record<string, boolean>>({});
+  const [openTips, setOpenTips] = useState<Record<string, boolean>>({});
   const [activeDomainFilter, setActiveDomainFilter] = useState<string>("ALL");
-  const [pedigreeDraft, setPedigreeDraft] = useState<PedigreeRow>({
+  const [pedigreeDraft, setPedigreeDraft] = useState<{
+    relation: string;
+    degree: number;
+    cancer_type: string;
+    age_at_diagnosis: string;
+    age_unsure: boolean;
+  }>({
     relation: "mother",
     degree: 1,
-    cancer_type: "Breast Cancer",
-    age_at_diagnosis: 48,
+    cancer_type: "breast",
+    age_at_diagnosis: "48",
+    age_unsure: false,
   });
 
   // Governance: Patient Release & Accepted Payers loaded dynamically from PostgreSQL
@@ -312,11 +328,16 @@ export function PatientIntakeFlow() {
   const [memberId, setMemberId] = useState("SYN-PPO-44219");
   const [insuranceStatus, setInsuranceStatus] = useState<InsuranceSummary | null>(null);
 
-  // Step 4: Evaluation & Visit Scheduling
+  // Step 4: Preliminary Confirmation Receipt & Scheduling / Coordinator Callback
   const [evaluation, setEvaluation] = useState<EvaluationResult | null>(null);
+  const [submittedAt, setSubmittedAt] = useState<string | null>(null);
   const [slots, setSlots] = useState<ConsultSlot[]>([]);
   const [bookedSlot, setBookedSlot] = useState<ConsultSlot | null>(null);
   const [appointmentId, setAppointmentId] = useState<string | null>(null);
+  const [scheduleOption, setScheduleOption] = useState<"app" | "callback">("app");
+  const [callbackPhone, setCallbackPhone] = useState("");
+  const [callbackWindow, setCallbackWindow] = useState<"MORNING" | "AFTERNOON" | "EVENING" | "ANYTIME">("ANYTIME");
+  const [callbackConfirmedRef, setCallbackConfirmedRef] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -557,8 +578,14 @@ export function PatientIntakeFlow() {
     setError(null);
     setBusy(true);
     try {
-      const submittedResponses = Object.entries(answers)
-        .filter(([, val]) => val !== undefined && val !== "")
+      const mergedAnswers = deriveCancerAndPedigreeAnswers(answers);
+      const validKeys = new Set(allQuestions.map((q) => q.question_key));
+      const submittedResponses = Object.entries(mergedAnswers)
+        .filter(([k, val]) => {
+          if (val === undefined || val === "") return false;
+          // Always send explicit answers in `answers` plus any derived keys
+          return answers[k] !== undefined || validKeys.has(k);
+        })
         .map(([question_key, answer_value]) => ({
           question_key,
           answer_value,
@@ -579,15 +606,17 @@ export function PatientIntakeFlow() {
       ]);
 
       const evalData = (await evalRes.json()) as EvaluationResult & { error?: string };
-      if (!evalRes.ok) throw new Error(evalData.error ?? "Assessment evaluation failed");
+      if (!evalRes.ok) throw new Error(evalData.error ?? "Assessment submission failed");
 
       const slotsData = (await slotsRes.json()) as { slots?: ConsultSlot[] };
       setEvaluation(evalData);
+      setSubmittedAt(new Date().toLocaleString());
       setSlots(slotsData.slots ?? []);
+      if (phone && !callbackPhone) setCallbackPhone(phone);
       setStep(4);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Evaluation failed");
+      setError(err instanceof Error ? err.message : "Submission failed");
     } finally {
       setBusy(false);
     }
@@ -615,6 +644,34 @@ export function PatientIntakeFlow() {
       setAppointmentId(data.appointment.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Booking failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRequestCallback(e: React.FormEvent) {
+    e.preventDefault();
+    if (!patientId || !callbackPhone.trim()) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/patient/appointments/callback-request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          patient_id: patientId,
+          workqueue_item_id: evaluation?.workqueue_item_id ?? null,
+          callback_phone: callbackPhone.trim(),
+          preferred_window: callbackWindow,
+        }),
+      });
+      const data = (await res.json()) as { reference_id?: string; error?: string };
+      if (!res.ok || !data.reference_id) {
+        throw new Error(data.error ?? "Unable to submit callback request");
+      }
+      setCallbackConfirmedRef(data.reference_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Callback request failed");
     } finally {
       setBusy(false);
     }
@@ -1451,9 +1508,10 @@ export function PatientIntakeFlow() {
                 <div className={`${isMobilePreview ? "" : "lg:col-span-9"} space-y-4`}>
                   {displayedQuestions.map((q) => {
                     const currentVal = answers[q.question_key];
+                    const isClinicianReview = isReviewWithClinicianValue(currentVal);
                     const isHeightUs = q.question_key === "height_cm";
                     const isWeightUs = q.question_key === "weight_kg";
-                    const showTip = !collapsedTips[q.question_key];
+                    const showTip = Boolean(openTips[q.question_key]);
 
                     const displayHeight =
                       isHeightUs && typeof currentVal === "number"
@@ -1462,10 +1520,19 @@ export function PatientIntakeFlow() {
                     const displayLbs =
                       isWeightUs && typeof currentVal === "number" ? kgToLbs(currentVal) : null;
 
+                    const derivedFromPedigree =
+                      q.input_type === "pedigree_array" && Array.isArray(currentVal) && currentVal.length > 0
+                        ? deriveCancerAndPedigreeAnswers({ family_cancer_pedigree: currentVal })
+                        : null;
+
                     return (
                       <div
                         key={q.id}
-                        className="rounded-2xl border border-[var(--border)] bg-white p-5 sm:p-6 shadow-xs space-y-3.5"
+                        className={`rounded-2xl border bg-white p-5 sm:p-6 shadow-xs space-y-3.5 transition-colors ${
+                          isClinicianReview
+                            ? "border-sky-300 bg-sky-50/20"
+                            : "border-[var(--border)]"
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="space-y-1.5">
@@ -1478,47 +1545,55 @@ export function PatientIntakeFlow() {
                                   Key Screening Question
                                 </span>
                               )}
+                              {isClinicianReview && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-900 bg-sky-100 border border-sky-200 px-2.5 py-0.5 rounded-md">
+                                  <Stethoscope className="h-3 w-3" />
+                                  Flagged to review with clinician
+                                </span>
+                              )}
                             </div>
-                            <p className="text-base font-semibold text-[var(--navy)] leading-snug">
-                              {isHeightUs
-                                ? "What is your height (feet and inches)?"
-                                : isWeightUs
-                                  ? "What is your current weight (in pounds, lbs)?"
-                                  : q.label_plain_english}
-                            </p>
+                            <div className="flex items-start gap-2">
+                              <p className="text-base font-semibold text-[var(--navy)] leading-snug">
+                                {isHeightUs
+                                  ? "What is your height (feet and inches)?"
+                                  : isWeightUs
+                                    ? "What is your current weight (in pounds, lbs)?"
+                                    : q.label_plain_english}
+                              </p>
+                              {q.helper_tooltip && (
+                                <button
+                                  type="button"
+                                  aria-label={`Explain question in plain English: ${q.label_plain_english}`}
+                                  aria-expanded={showTip}
+                                  title="Tap for a plain-English explanation"
+                                  onClick={() =>
+                                    setOpenTips((prev) => ({
+                                      ...prev,
+                                      [q.question_key]: !prev[q.question_key],
+                                    }))
+                                  }
+                                  className={`mt-0.5 inline-flex items-center justify-center h-6 w-6 rounded-full shrink-0 transition-colors cursor-pointer ${
+                                    showTip
+                                      ? "bg-[var(--teal)] text-white"
+                                      : "bg-[var(--teal-soft)] text-[var(--teal-dark)] hover:bg-[var(--teal)] hover:text-white"
+                                  }`}
+                                >
+                                  <HelpCircle className="h-4 w-4" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-
-                          {q.helper_tooltip && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCollapsedTips((prev) => ({
-                                  ...prev,
-                                  [q.question_key]: !prev[q.question_key],
-                                }))
-                              }
-                              className="inline-flex items-center gap-1 shrink-0 text-xs font-medium text-[var(--teal-dark)] hover:underline cursor-pointer"
-                            >
-                              <HelpCircle className="h-4 w-4" />
-                              <span className="hidden sm:inline">
-                                {showTip ? "Hide" : "Why we ask"}
-                              </span>
-                            </button>
-                          )}
                         </div>
 
                         {showTip && q.helper_tooltip && (
-                          <div className="rounded-xl bg-[var(--bg)] border border-[var(--border)] px-3.5 py-2.5 text-xs text-[var(--muted)] flex items-start gap-2 leading-relaxed">
+                          <div className="rounded-xl bg-[var(--bg)] border border-[var(--teal)]/30 px-3.5 py-2.5 text-xs text-[var(--navy)] flex items-start gap-2 leading-relaxed">
                             <Info className="h-3.5 w-3.5 text-[var(--teal)] shrink-0 mt-0.5" />
-                            <span>
-                              <strong className="text-[var(--navy)]">Why we ask:</strong>{" "}
-                              {q.helper_tooltip}
-                            </span>
+                            <span>{q.helper_tooltip}</span>
                           </div>
                         )}
 
-                        {/* US Standard Height: Feet & Inches */}
-                        {isHeightUs && (
+                        {/* Height: Feet & Inches */}
+                        {isHeightUs && !isClinicianReview && (
                           <div className="flex flex-wrap items-center gap-3">
                             <select
                               aria-label="Height in feet"
@@ -1577,8 +1652,8 @@ export function PatientIntakeFlow() {
                           </div>
                         )}
 
-                        {/* US Standard Weight: Pounds (lbs) */}
-                        {isWeightUs && (
+                        {/* Weight: Pounds (lbs) */}
+                        {isWeightUs && !isClinicianReview && (
                           <div className="flex items-center gap-2.5">
                             <div className="relative max-w-[220px] w-full">
                               <input
@@ -1640,6 +1715,7 @@ export function PatientIntakeFlow() {
 
                         {!isHeightUs &&
                           !isWeightUs &&
+                          !isClinicianReview &&
                           (q.input_type === "number" || q.input_type === "lab_numeric") && (
                             <input
                               type="number"
@@ -1679,7 +1755,61 @@ export function PatientIntakeFlow() {
                           </div>
                         )}
 
-                        {q.input_type === "date" && (
+                        {/* Multi-Selector Tool (e.g., Personal Cancer History Types) */}
+                        {q.input_type === "multiselect" && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap gap-2">
+                              {(q.options_json ?? [])
+                                .filter((opt) => {
+                                  const v = String(opt.value);
+                                  if (sexAtBirth === "Male" && (v === "ovarian" || v === "endometrial")) {
+                                    return false;
+                                  }
+                                  if (sexAtBirth === "Female" && v === "prostate") {
+                                    return false;
+                                  }
+                                  return true;
+                                })
+                                .map((opt) => {
+                                  const selectedList = Array.isArray(currentVal)
+                                    ? (currentVal as string[])
+                                    : [];
+                                  const isPicked = selectedList.includes(String(opt.value));
+                                  return (
+                                    <button
+                                      key={String(opt.value)}
+                                      type="button"
+                                      onClick={() => {
+                                        const nextList = isPicked
+                                          ? selectedList.filter((x) => x !== String(opt.value))
+                                          : [...selectedList, String(opt.value)];
+                                        setAnswers((prev) => ({
+                                          ...prev,
+                                          [q.question_key]: nextList,
+                                        }));
+                                      }}
+                                      className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+                                        isPicked
+                                          ? "border-[var(--navy)] bg-[var(--navy)] text-white font-semibold shadow-xs"
+                                          : "border-slate-300 bg-white text-[var(--navy)] hover:border-[var(--teal)] hover:bg-[var(--teal-soft)]/40"
+                                      }`}
+                                    >
+                                      {isPicked && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                            {Array.isArray(currentVal) && currentVal.length > 0 && (
+                              <p className="text-[11px] font-medium text-[var(--teal-dark)]">
+                                Selected {currentVal.length} type{currentVal.length === 1 ? "" : "s"} — any
+                                needed follow-up questions appear automatically below.
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {q.input_type === "date" && !isClinicianReview && (
                           <input
                             type="date"
                             value={typeof currentVal === "string" ? currentVal : ""}
@@ -1690,11 +1820,12 @@ export function PatientIntakeFlow() {
                           />
                         )}
 
-                        {q.input_type === "pedigree_array" && (
+                        {/* Structured Family Cancer Multi-Selector & Auto-Populator */}
+                        {q.input_type === "pedigree_array" && !isClinicianReview && (
                           <div className="space-y-3 rounded-xl bg-[var(--bg)] border border-[var(--border)] p-4">
                             <p className="text-xs text-[var(--muted)]">
-                              Add close biological relatives diagnosed with cancer so we can
-                              accurately evaluate hereditary screening eligibility:
+                              Add each biological relative once — we automatically fill in all
+                              related family history counts, cancer types, ages, and generations:
                             </p>
                             <div
                               className={`grid ${
@@ -1704,19 +1835,26 @@ export function PatientIntakeFlow() {
                               <select
                                 aria-label="Relative relationship"
                                 value={pedigreeDraft.relation}
-                                onChange={(e) =>
-                                  setPedigreeDraft({ ...pedigreeDraft, relation: e.target.value })
-                                }
+                                onChange={(e) => {
+                                  const picked = FAMILY_RELATIVE_OPTIONS.find(
+                                    (r) => r.value === e.target.value,
+                                  );
+                                  setPedigreeDraft({
+                                    ...pedigreeDraft,
+                                    relation: e.target.value,
+                                    degree: picked?.degree ?? 1,
+                                  });
+                                }}
                                 className="h-11 sm:h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-sm sm:text-xs"
                               >
-                                <option value="mother">Mother (1st deg)</option>
-                                <option value="father">Father (1st deg)</option>
-                                <option value="sister">Sister (1st deg)</option>
-                                <option value="brother">Brother (1st deg)</option>
+                                {FAMILY_RELATIVE_OPTIONS.map((rel) => (
+                                  <option key={rel.value} value={rel.value}>
+                                    {rel.label}
+                                  </option>
+                                ))}
                               </select>
-                              <input
-                                aria-label="Cancer type"
-                                placeholder="Cancer type"
+                              <select
+                                aria-label="Relative cancer type"
                                 value={pedigreeDraft.cancer_type}
                                 onChange={(e) =>
                                   setPedigreeDraft({
@@ -1725,68 +1863,174 @@ export function PatientIntakeFlow() {
                                   })
                                 }
                                 className="h-11 sm:h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-sm sm:text-xs"
-                              />
-                              <input
-                                aria-label="Age at diagnosis"
-                                type="number"
-                                placeholder="Age at dx"
-                                value={pedigreeDraft.age_at_diagnosis}
-                                onChange={(e) =>
-                                  setPedigreeDraft({
-                                    ...pedigreeDraft,
-                                    age_at_diagnosis: Number(e.target.value),
-                                  })
-                                }
-                                className="h-11 sm:h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-sm sm:text-xs"
-                              />
+                              >
+                                {CANCER_TYPE_OPTIONS.map((ct) => (
+                                  <option key={ct.value} value={ct.value}>
+                                    {ct.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  aria-label="Age at diagnosis"
+                                  type="number"
+                                  min={1}
+                                  max={110}
+                                  disabled={pedigreeDraft.age_unsure}
+                                  placeholder="Age at dx"
+                                  value={pedigreeDraft.age_unsure ? "" : pedigreeDraft.age_at_diagnosis}
+                                  onChange={(e) =>
+                                    setPedigreeDraft({
+                                      ...pedigreeDraft,
+                                      age_at_diagnosis: e.target.value,
+                                    })
+                                  }
+                                  className="w-full h-11 sm:h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-sm sm:text-xs disabled:bg-slate-100"
+                                />
+                                <label className="inline-flex items-center gap-1 text-[11px] text-[var(--muted)] shrink-0 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={pedigreeDraft.age_unsure}
+                                    onChange={(e) =>
+                                      setPedigreeDraft({
+                                        ...pedigreeDraft,
+                                        age_unsure: e.target.checked,
+                                      })
+                                    }
+                                    className="h-3.5 w-3.5 accent-[var(--teal)]"
+                                  />
+                                  Unsure
+                                </label>
+                              </div>
                               <button
+                                id="add-family-relative-btn"
                                 type="button"
                                 onClick={() => {
                                   const list = Array.isArray(currentVal)
                                     ? (currentVal as PedigreeRow[])
                                     : [];
+                                  const cancerLabel =
+                                    CANCER_TYPE_OPTIONS.find(
+                                      (c) => c.value === pedigreeDraft.cancer_type,
+                                    )?.label ?? pedigreeDraft.cancer_type;
+                                  const parsedAge =
+                                    !pedigreeDraft.age_unsure && pedigreeDraft.age_at_diagnosis
+                                      ? Number(pedigreeDraft.age_at_diagnosis)
+                                      : 0;
                                   setAnswers((prev) => ({
                                     ...prev,
-                                    [q.question_key]: [...list, { ...pedigreeDraft }],
+                                    [q.question_key]: [
+                                      ...list,
+                                      {
+                                        relation: pedigreeDraft.relation,
+                                        degree: pedigreeDraft.degree,
+                                        cancer_type: cancerLabel,
+                                        age_at_diagnosis: parsedAge,
+                                      },
+                                    ],
                                   }));
                                 }}
-                                className="inline-flex items-center justify-center gap-1 h-11 sm:h-9 rounded-lg bg-[var(--teal)] text-white text-xs font-semibold cursor-pointer"
+                                className="inline-flex items-center justify-center gap-1 h-11 sm:h-9 rounded-lg bg-[var(--teal)] hover:bg-[var(--teal-dark)] text-white text-xs font-semibold cursor-pointer"
                               >
                                 <Plus className="h-3.5 w-3.5" /> Add Relative
                               </button>
                             </div>
 
                             {Array.isArray(currentVal) && currentVal.length > 0 && (
-                              <ul className="space-y-1.5">
-                                {(currentVal as PedigreeRow[]).map((rel, idx) => (
-                                  <li
-                                    key={idx}
-                                    className="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs"
-                                  >
+                              <div className="space-y-2">
+                                <ul className="space-y-1.5">
+                                  {(currentVal as PedigreeRow[]).map((rel, idx) => {
+                                    const relLabel =
+                                      FAMILY_RELATIVE_OPTIONS.find((r) => r.value === rel.relation)
+                                        ?.label ?? rel.relation.replace(/_/g, " ");
+                                    return (
+                                      <li
+                                        key={idx}
+                                        className="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs"
+                                      >
+                                        <span>
+                                          <strong className="capitalize">{relLabel}</strong> &mdash;{" "}
+                                          {rel.cancer_type} (
+                                          {rel.age_at_diagnosis > 0
+                                            ? `diagnosed age ${rel.age_at_diagnosis}`
+                                            : "age unsure"}
+                                          )
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setAnswers((prev) => ({
+                                              ...prev,
+                                              [q.question_key]: (currentVal as PedigreeRow[]).filter(
+                                                (_, i) => i !== idx,
+                                              ),
+                                            }))
+                                          }
+                                          className="text-slate-400 hover:text-rose-700 cursor-pointer p-1"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+
+                                {derivedFromPedigree && (
+                                  <div className="rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2 text-[11px] text-teal-950 flex items-start gap-1.5">
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-teal-700 shrink-0 mt-0.5" />
                                     <span>
-                                      <strong className="capitalize">{rel.relation}</strong> &mdash;{" "}
-                                      {rel.cancer_type} (diagnosed age {rel.age_at_diagnosis})
+                                      <strong>Automatically applied to your clinical profile:</strong>{" "}
+                                      {currentVal.length} relative{currentVal.length === 1 ? "" : "s"}{" "}
+                                      across{" "}
+                                      {String(derivedFromPedigree.family_cancer_generations_affected ?? 1)}{" "}
+                                      generation
+                                      {derivedFromPedigree.family_cancer_generations_affected === 1
+                                        ? ""
+                                        : "s"}
+                                      {typeof derivedFromPedigree.youngest_family_breast_cancer_age === "number"
+                                        ? ` · youngest breast dx age ${derivedFromPedigree.youngest_family_breast_cancer_age}`
+                                        : ""}
+                                      {typeof derivedFromPedigree.youngest_family_crc_age === "number"
+                                        ? ` · youngest colorectal/uterine dx age ${derivedFromPedigree.youngest_family_crc_age}`
+                                        : ""}
+                                      {derivedFromPedigree.has_prostate_cancer_family_history === true
+                                        ? " · prostate family history noted"
+                                        : ""}
+                                      . No need to re-answer individual family count questions.
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setAnswers((prev) => ({
-                                          ...prev,
-                                          [q.question_key]: (currentVal as PedigreeRow[]).filter(
-                                            (_, i) => i !== idx,
-                                          ),
-                                        }))
-                                      }
-                                      className="text-slate-400 hover:text-rose-700 cursor-pointer p-1"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </li>
-                                ))}
-                              </ul>
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}
+
+                        {/* Universal "Review with a clinician" Option */}
+                        <div className="pt-1 flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isClinicianReview) {
+                                setAnswers((prev) => ({ ...prev, [q.question_key]: undefined }));
+                              } else {
+                                setAnswers((prev) => ({
+                                  ...prev,
+                                  [q.question_key]: REVIEW_WITH_CLINICIAN_VALUE,
+                                }));
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
+                              isClinicianReview
+                                ? "border-sky-500 bg-sky-600 text-white"
+                                : "border-slate-200 bg-slate-50 text-slate-600 hover:border-sky-300 hover:bg-sky-50 hover:text-sky-900"
+                            }`}
+                          >
+                            <Stethoscope className="h-3.5 w-3.5" />
+                            {isClinicianReview
+                              ? "Will review with a clinician (Tap to answer instead)"
+                              : "Unsure — Review with a clinician"}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -1961,7 +2205,7 @@ export function PatientIntakeFlow() {
                     onClick={() => void handleEvaluateAndLoadSlots()}
                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--navy)] px-7 py-3 min-h-[48px] text-sm font-semibold text-white hover:bg-[var(--navy-dark)] disabled:opacity-50 cursor-pointer shadow-xs"
                   >
-                    {busy ? "Creating Your Personalized Care Plan..." : "Submit & View My Care Plan"}
+                    {busy ? "Submitting for Clinician Verification..." : "Submit for Clinician Verification"}
                     <ArrowRight className="h-4 w-4" />
                   </button>
                 </div>
@@ -1969,149 +2213,375 @@ export function PatientIntakeFlow() {
             </div>
           )}
 
-          {/* STEP 4: Full-Page Personalized Results Summary & Visit Scheduling */}
-          {step === 4 && evaluation && (
-            <div
-              className={`w-full ${
-                isMobilePreview ? "px-4 py-5 space-y-4" : "px-5 sm:px-8 lg:px-12 py-8 space-y-6"
-              }`}
-            >
-              {(evaluation.highest_acuity === "ACUTE_RED_FLAG" ||
-                evaluation.workqueue_priority === "HIGH") && (
-                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-5 text-amber-950 space-y-1.5">
-                  <p className="text-sm font-bold flex items-center gap-2">
-                    <AlertTriangle className="h-5 w-5 text-amber-700 shrink-0" />
-                    High-Priority Clinical Findings Flagged for Prompt Review
-                  </p>
-                  <p className="text-xs leading-relaxed">
-                    One or more of your answers indicate findings that deserve prompt physician
-                    review. If you are experiencing severe or sudden symptoms right now, please
-                    call 911 or visit the nearest emergency department. Our RadManagement care team
-                    has flagged your record as <strong>High Priority</strong> for outreach.
-                  </p>
-                </div>
-              )}
+          {/* STEP 4: Preliminary Confirmation Receipt + Appointment Booking OR Coordinator Callback */}
+          {step === 4 && evaluation && (() => {
+            const hCm = typeof answers.height_cm === "number" ? answers.height_cm : null;
+            const wKg = typeof answers.weight_kg === "number" ? answers.weight_kg : null;
+            const htDisp = hCm ? cmToFeetInches(hCm) : null;
+            const wtDisp = wKg ? kgToLbs(wKg) : null;
+            const personalCancerList = Array.isArray(answers.personal_cancer_types_selected)
+              ? (answers.personal_cancer_types_selected as string[]).map(
+                  (v) => CANCER_TYPE_OPTIONS.find((c) => c.value === v)?.label ?? v,
+                )
+              : [];
+            const familyRows = Array.isArray(answers.family_cancer_pedigree)
+              ? (answers.family_cancer_pedigree as PedigreeRow[])
+              : [];
+            const clinicianReviewQuestions = visibleQuestions.filter((q) =>
+              isReviewWithClinicianValue(answers[q.question_key]),
+            );
+            const answeredAcuteYes = Array.from(ACUTE_EMERGENCY_KEYS).some(
+              (k) => answers[k] === true,
+            );
 
+            return (
               <div
-                className={`grid ${
-                  isMobilePreview ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-12"
-                } gap-6 items-start`}
+                className={`w-full ${
+                  isMobilePreview ? "px-4 py-5 space-y-4" : "px-5 sm:px-8 lg:px-12 py-8 space-y-6"
+                }`}
               >
-                <div
-                  className={`${
-                    isMobilePreview ? "" : "lg:col-span-7"
-                  } rounded-2xl border border-[var(--border)] bg-white p-5 sm:p-7 shadow-xs space-y-4`}
-                >
-                  <div>
-                    <h1 className="text-xl sm:text-2xl font-bold text-[var(--navy)] tracking-tight">
-                      Your Personalized Preventive Care Plan
-                    </h1>
-                    <p className="text-sm text-[var(--muted)] mt-1 leading-relaxed">
-                      {evaluation.triggered_count === 0
-                        ? "Great news — no elevated preventive imaging risk pathways were triggered today. Continue routine annual wellness checkups with your physician."
-                        : `Based on your answers, we identified ${evaluation.triggered_count} personalized preventive pathway${
-                            evaluation.triggered_count === 1 ? "" : "s"
-                          } to review with a RadManagement imaging clinician.`}
+                {answeredAcuteYes && (
+                  <div className="rounded-2xl border-2 border-rose-300 bg-rose-50 p-5 text-rose-950 space-y-1.5">
+                    <p className="text-sm font-bold flex items-center gap-2">
+                      <AlertTriangle className="h-5 w-5 text-rose-700 shrink-0" />
+                      Reminder: Call 911 or Visit an Emergency Room for Acute Symptoms
+                    </p>
+                    <p className="text-xs leading-relaxed">
+                      Because you reported an acute symptom, please do not wait for clinician review
+                      if you are experiencing sudden or severe symptoms right now — call{" "}
+                      <strong>911</strong> or go to the nearest Emergency Room immediately.
                     </p>
                   </div>
+                )}
 
-                  {evaluation.triggered_pathways.length > 0 && (
-                    <ul className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden">
-                      {evaluation.triggered_pathways.map((p) => {
-                        const isHigh =
-                          p.acuity_level === "ACUTE_RED_FLAG" || p.acuity_level === "HIGH_RISK";
-                        return (
-                          <li key={p.rule_code} className="p-4 space-y-1.5 bg-white">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-sm font-bold text-[var(--navy)]">
-                                {p.display_name ?? p.rule_code}
-                              </span>
-                              <span
-                                className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
-                                  isHigh
-                                    ? "bg-amber-100 text-amber-900"
-                                    : "bg-[var(--teal-soft)] text-[var(--navy)]"
-                                }`}
-                              >
-                                {isHigh ? "High Priority" : "Standard Preventive"}
-                              </span>
-                            </div>
-                            <p className="text-xs text-[var(--muted)] leading-relaxed">
-                              {p.recommended_intervention}
-                            </p>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-
-                {/* Visit Scheduling */}
                 <div
-                  className={`${
-                    isMobilePreview ? "" : "lg:col-span-5"
-                  } rounded-2xl border border-[var(--border)] bg-white p-5 sm:p-7 shadow-xs space-y-4`}
+                  className={`grid ${
+                    isMobilePreview ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-12"
+                  } gap-6 items-start`}
                 >
-                  <div className="flex items-center gap-2.5">
-                    <div className="h-9 w-9 rounded-xl bg-[var(--teal-soft)] text-[var(--teal)] flex items-center justify-center shrink-0">
-                      <CalendarCheck className="h-5 w-5" />
+                  {/* LEFT: Preliminary Confirmation Receipt (Zero Clinical Risk Results Shown) */}
+                  <div
+                    className={`${
+                      isMobilePreview ? "" : "lg:col-span-7"
+                    } rounded-2xl border border-[var(--border)] bg-white p-5 sm:p-7 shadow-xs space-y-5`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--border)]">
+                      <div className="space-y-1">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--teal-soft)] border border-[var(--teal)]/40 px-3 py-1 text-xs font-bold text-[var(--teal-dark)]">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Submitted for Clinician Verification
+                        </span>
+                        <h1 className="text-xl sm:text-2xl font-bold text-[var(--navy)] tracking-tight pt-1">
+                          Preliminary Confirmation Receipt
+                        </h1>
+                        <p className="text-xs text-[var(--muted)] leading-relaxed">
+                          Thank you, <strong>{firstName} {lastName}</strong>. Your health history
+                          has been securely delivered to a licensed RadManagement LLC clinician for
+                          personal review. Clinical findings and personalized screening options will
+                          be shared directly by your care team after verification.
+                        </p>
+                      </div>
+                      <div className="text-right text-[11px] font-mono text-[var(--muted)] space-y-0.5">
+                        <p>Ref: {evaluation.session_id.slice(0, 8).toUpperCase()}</p>
+                        {submittedAt && <p>{submittedAt}</p>}
+                      </div>
                     </div>
-                    <div>
-                      <h2 className="text-base font-bold text-[var(--navy)]">
-                        Schedule Your Guided Risk Review Visit
-                      </h2>
-                      <p className="text-xs text-[var(--muted)]">
-                        Pick a convenient time to review your summary and coordinate recommended
-                        imaging.
+
+                    {/* Biometrics & Entered Summary */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 p-4 space-y-1.5">
+                        <p className="font-bold text-[var(--navy)] uppercase tracking-wide text-[11px]">
+                          Biometrics &amp; Lifestyle Entered
+                        </p>
+                        <p className="text-slate-700">
+                          Height:{" "}
+                          <strong>
+                            {htDisp
+                              ? `${htDisp.feet}' ${htDisp.inches}"`
+                              : isReviewWithClinicianValue(answers.height_cm)
+                                ? "Review with clinician"
+                                : "Not entered"}
+                          </strong>
+                        </p>
+                        <p className="text-slate-700">
+                          Weight:{" "}
+                          <strong>
+                            {wtDisp !== null
+                              ? `${wtDisp} lbs`
+                              : isReviewWithClinicianValue(answers.weight_kg)
+                                ? "Review with clinician"
+                                : "Not entered"}
+                          </strong>
+                        </p>
+                        {liveBmi !== null && (
+                          <p className="text-slate-700">
+                            Calculated BMI: <strong>{liveBmi}</strong>
+                          </p>
+                        )}
+                        <p className="text-slate-700">
+                          Smoking History:{" "}
+                          <strong className="capitalize">
+                            {isReviewWithClinicianValue(answers.smoking_status)
+                              ? "Review with clinician"
+                              : answers.smoking_status
+                                ? String(answers.smoking_status)
+                                : "Not entered"}
+                          </strong>
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 p-4 space-y-1.5">
+                        <p className="font-bold text-[var(--navy)] uppercase tracking-wide text-[11px]">
+                          Submission Status
+                        </p>
+                        <p className="text-slate-700">
+                          Status:{" "}
+                          <strong className="text-[var(--teal-dark)]">
+                            Submitted for Clinician Verification
+                          </strong>
+                        </p>
+                        <p className="text-slate-700">
+                          Questions Addressed:{" "}
+                          <strong>
+                            {totalAnswered} of {visibleQuestions.length}
+                          </strong>
+                        </p>
+                        <p className="text-slate-700">
+                          Flagged for Clinician Discussion:{" "}
+                          <strong>{clinicianReviewQuestions.length}</strong>
+                        </p>
+                        {insuranceStatus && (
+                          <p className="text-slate-700">
+                            Coverage Check: <strong>{insuranceStatus.coverage_status}</strong>
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Personal & Family Cancer Summary */}
+                    <div className="rounded-xl border border-[var(--border)] bg-white p-4 space-y-2.5 text-xs">
+                      <p className="font-bold text-[var(--navy)] uppercase tracking-wide text-[11px] flex items-center gap-1.5">
+                        <Users className="h-3.5 w-3.5 text-[var(--teal)]" />
+                        Personal &amp; Family Cancer History Summary
                       </p>
+                      <div className="space-y-1.5 text-slate-700">
+                        <p>
+                          <strong>Personal History:</strong>{" "}
+                          {answers.has_any_personal_cancer_history === true
+                            ? personalCancerList.length > 0
+                              ? `${personalCancerList.join(", ")}${
+                                  answers.has_active_cancer === true ? " (Active treatment)" : ""
+                                }`
+                              : "Reported personal history (details to review with clinician)"
+                            : isReviewWithClinicianValue(answers.has_any_personal_cancer_history)
+                              ? "Flagged to review with clinician"
+                              : "None reported"}
+                        </p>
+                        <div>
+                          <strong>Family History:</strong>{" "}
+                          {familyRows.length > 0 ? (
+                            <ul className="mt-1.5 space-y-1 pl-1">
+                              {familyRows.map((rel, idx) => {
+                                const relLabel =
+                                  FAMILY_RELATIVE_OPTIONS.find((r) => r.value === rel.relation)
+                                    ?.label ?? rel.relation.replace(/_/g, " ");
+                                return (
+                                  <li
+                                    key={idx}
+                                    className="rounded-lg bg-[var(--bg)] px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <strong className="capitalize">{relLabel}</strong> &mdash;{" "}
+                                    {rel.cancer_type} (
+                                    {rel.age_at_diagnosis > 0
+                                      ? `age ${rel.age_at_diagnosis}`
+                                      : "age unsure"}
+                                    )
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          ) : isReviewWithClinicianValue(answers.has_any_family_cancer_history) ? (
+                            <span>Flagged to review with clinician</span>
+                          ) : (
+                            <span>No biological relatives with cancer reported</span>
+                          )}
+                        </div>
+                      </div>
                     </div>
+
+                    {/* Items Marked "Review with a clinician" */}
+                    {clinicianReviewQuestions.length > 0 && (
+                      <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4 space-y-2 text-xs">
+                        <p className="font-bold text-sky-950 flex items-center gap-1.5">
+                          <Stethoscope className="h-4 w-4 text-sky-700" />
+                          Items You Asked to Review with a Clinician ({clinicianReviewQuestions.length})
+                        </p>
+                        <ul className="list-disc pl-5 space-y-1 text-sky-900">
+                          {clinicianReviewQuestions.map((q) => (
+                            <li key={q.question_key}>{q.label_plain_english}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
 
-                  {bookedSlot && appointmentId ? (
-                    <div className="rounded-xl border border-[var(--teal)]/40 bg-[var(--teal-soft)] p-4 text-sm text-[var(--navy)] space-y-1">
-                      <p className="font-bold flex items-center gap-1.5">
-                        <CheckCircle2 className="h-4 w-4 text-[var(--teal)]" />
-                        Appointment Confirmed &mdash; Added to Care Calendar
-                      </p>
-                      <p className="text-xs text-[var(--muted)]">
-                        {new Date(bookedSlot.scheduled_start).toLocaleString()} &middot;{" "}
-                        {bookedSlot.provider_display} ({bookedSlot.modality})
-                      </p>
-                      <p className="text-[11px] font-mono text-[var(--teal-dark)]">
-                        Confirmation Ref: {appointmentId}
-                      </p>
+                  {/* RIGHT: Schedule in App OR Have a Coordinator Call You */}
+                  <div
+                    className={`${
+                      isMobilePreview ? "" : "lg:col-span-5"
+                    } rounded-2xl border border-[var(--border)] bg-white p-5 sm:p-7 shadow-xs space-y-4`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div className="h-9 w-9 rounded-xl bg-[var(--teal-soft)] text-[var(--teal)] flex items-center justify-center shrink-0">
+                        <CalendarCheck className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <h2 className="text-base font-bold text-[var(--navy)]">
+                          Next Step: Schedule Your Review Visit
+                        </h2>
+                        <p className="text-xs text-[var(--muted)]">
+                          Book a time directly in the app or have our care coordinator call you.
+                        </p>
+                      </div>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-3">
-                      {slots.map((slot) => (
+
+                    {/* Mode Switcher: Book in App vs Coordinator Callback */}
+                    <div className="grid grid-cols-2 gap-2 rounded-xl bg-[var(--bg)] p-1 border border-[var(--border)]">
+                      <button
+                        id="schedule-in-app-tab"
+                        type="button"
+                        onClick={() => setScheduleOption("app")}
+                        className={`py-2 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                          scheduleOption === "app"
+                            ? "bg-[var(--navy)] text-white shadow-xs"
+                            : "text-[var(--muted)] hover:text-[var(--navy)]"
+                        }`}
+                      >
+                        Schedule in App
+                      </button>
+                      <button
+                        id="request-callback-tab"
+                        type="button"
+                        onClick={() => setScheduleOption("callback")}
+                        className={`py-2 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                          scheduleOption === "callback"
+                            ? "bg-[var(--navy)] text-white shadow-xs"
+                            : "text-[var(--muted)] hover:text-[var(--navy)]"
+                        }`}
+                      >
+                        Have Coordinator Call Me
+                      </button>
+                    </div>
+
+                    {scheduleOption === "app" ? (
+                      bookedSlot && appointmentId ? (
+                        <div className="rounded-xl border border-[var(--teal)]/40 bg-[var(--teal-soft)] p-4 text-sm text-[var(--navy)] space-y-1">
+                          <p className="font-bold flex items-center gap-1.5">
+                            <CheckCircle2 className="h-4 w-4 text-[var(--teal)]" />
+                            Appointment Confirmed &mdash; Added to Care Calendar
+                          </p>
+                          <p className="text-xs text-[var(--muted)]">
+                            {new Date(bookedSlot.scheduled_start).toLocaleString()} &middot;{" "}
+                            {bookedSlot.provider_display} ({bookedSlot.modality})
+                          </p>
+                          <p className="text-[11px] font-mono text-[var(--teal-dark)]">
+                            Confirmation Ref: {appointmentId}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-3">
+                          {slots.map((slot) => (
+                            <button
+                              key={slot.slot_id}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleBookSlot(slot)}
+                              className="text-left rounded-xl border border-[var(--border)] p-4 hover:border-[var(--teal)] hover:bg-[var(--teal-soft)]/50 transition-all cursor-pointer space-y-1 min-h-[64px]"
+                            >
+                              <p className="text-sm font-semibold text-[var(--navy)]">
+                                {new Date(slot.scheduled_start).toLocaleString(undefined, {
+                                  weekday: "short",
+                                  month: "short",
+                                  day: "numeric",
+                                  hour: "numeric",
+                                  minute: "2-digit",
+                                })}
+                              </p>
+                              <p className="text-xs text-[var(--muted)]">{slot.provider_display}</p>
+                              <p className="text-[11px] text-[var(--teal-dark)] font-semibold">
+                                {slot.modality}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    ) : callbackConfirmedRef ? (
+                      <div className="rounded-xl border border-[var(--teal)]/40 bg-[var(--teal-soft)] p-4 text-sm text-[var(--navy)] space-y-1.5">
+                        <p className="font-bold flex items-center gap-1.5">
+                          <PhoneCall className="h-4 w-4 text-[var(--teal)]" />
+                          Coordinator Callback Scheduled
+                        </p>
+                        <p className="text-xs text-[var(--muted)] leading-relaxed">
+                          A RadManagement LLC care coordinator will call you at{" "}
+                          <strong>{callbackPhone}</strong> to review scheduling options and
+                          coordinate your clinician visit.
+                        </p>
+                        <p className="text-[11px] font-mono text-[var(--teal-dark)]">
+                          Callback Ref: {callbackConfirmedRef}
+                        </p>
+                      </div>
+                    ) : (
+                      <form onSubmit={(e) => void handleRequestCallback(e)} className="space-y-3">
+                        <p className="text-xs text-[var(--muted)] leading-relaxed">
+                          Prefer to speak with someone? Share your best phone number and time
+                          window, and our coordinator will call you to book your appointment.
+                        </p>
+                        <label className="block space-y-1 text-xs font-semibold text-[var(--navy)]">
+                          <span>Best Phone Number *</span>
+                          <input
+                            id="callback-phone-input"
+                            type="tel"
+                            required
+                            placeholder="(555) 234-5678"
+                            value={callbackPhone}
+                            onChange={(e) => setCallbackPhone(e.target.value)}
+                            className="w-full h-11 rounded-xl border border-slate-300 px-3.5 text-sm font-normal"
+                          />
+                        </label>
+                        <label className="block space-y-1 text-xs font-semibold text-[var(--navy)]">
+                          <span>Preferred Time to Call</span>
+                          <select
+                            id="callback-window-select"
+                            value={callbackWindow}
+                            onChange={(e) =>
+                              setCallbackWindow(
+                                e.target.value as "MORNING" | "AFTERNOON" | "EVENING" | "ANYTIME",
+                              )
+                            }
+                            className="w-full h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm font-normal"
+                          >
+                            <option value="ANYTIME">Anytime during business hours</option>
+                            <option value="MORNING">Morning (8 AM – 12 PM)</option>
+                            <option value="AFTERNOON">Afternoon (12 PM – 5 PM)</option>
+                            <option value="EVENING">Evening (5 PM – 7 PM)</option>
+                          </select>
+                        </label>
                         <button
-                          key={slot.slot_id}
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleBookSlot(slot)}
-                          className="text-left rounded-xl border border-[var(--border)] p-4 hover:border-[var(--teal)] hover:bg-[var(--teal-soft)]/50 transition-all cursor-pointer space-y-1 min-h-[64px]"
+                          id="submit-callback-request-btn"
+                          type="submit"
+                          disabled={busy || !callbackPhone.trim()}
+                          className="w-full h-11 rounded-xl bg-[var(--teal)] hover:bg-[var(--teal-dark)] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                         >
-                          <p className="text-sm font-semibold text-[var(--navy)]">
-                            {new Date(slot.scheduled_start).toLocaleString(undefined, {
-                              weekday: "short",
-                              month: "short",
-                              day: "numeric",
-                              hour: "numeric",
-                              minute: "2-digit",
-                            })}
-                          </p>
-                          <p className="text-xs text-[var(--muted)]">{slot.provider_display}</p>
-                          <p className="text-[11px] text-[var(--teal-dark)] font-semibold">
-                            {slot.modality}
-                          </p>
+                          <PhoneCall className="h-4 w-4" />
+                          {busy ? "Sending Request..." : "Request Coordinator Callback"}
                         </button>
-                      ))}
-                    </div>
-                  )}
+                      </form>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </main>
 
         <footer className="w-full border-t border-[var(--border)] bg-white py-4 px-5 sm:px-8 lg:px-12 mt-auto">

@@ -1,4 +1,7 @@
-import type { QuestionDto } from "@healthcare/shared-contracts";
+import {
+  deriveCancerAndPedigreeAnswers,
+  type QuestionDto,
+} from "@healthcare/shared-contracts";
 
 export function computeAgeFromDob(dob: string, refDate: Date = new Date()): number | undefined {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) return undefined;
@@ -13,15 +16,24 @@ export function computeAgeFromDob(dob: string, refDate: Date = new Date()): numb
 }
 
 /**
- * Evaluates knockout branching (`display_conditions.depends_on`) and demographic conditions
- * purely in memory (zero browser storage) to determine whether a question should render.
+ * Evaluates knockout branching (`display_conditions.depends_on`), demographic conditions,
+ * auto-derived suppression, and EHR_LAB omission (unless pre-populated) purely in memory.
  */
 export function isQuestionVisible(
   question: QuestionDto,
   answers: Record<string, unknown>,
   demographics: { sex_at_birth?: string; age?: number },
+  prepopulatedKeys?: ReadonlySet<string>,
 ): boolean {
-  const cond = question.display_conditions ?? {};
+  const cond = (question.display_conditions ?? {}) as Record<string, unknown>;
+
+  if (cond.auto_derived_from_parent === true) {
+    return false;
+  }
+
+  if (question.data_source === "EHR_LAB" && !prepopulatedKeys?.has(question.question_key)) {
+    return false;
+  }
 
   if (demographics.sex_at_birth && cond.sex_at_birth !== undefined) {
     const allowed = Array.isArray(cond.sex_at_birth) ? cond.sex_at_birth : [cond.sex_at_birth];
@@ -34,8 +46,9 @@ export function isQuestionVisible(
   }
 
   if (cond.depends_on && typeof cond.depends_on === "object") {
-    for (const [depKey, expected] of Object.entries(cond.depends_on)) {
-      const actual = answers[depKey];
+    const derived = deriveCancerAndPedigreeAnswers(answers);
+    for (const [depKey, expected] of Object.entries(cond.depends_on as Record<string, unknown>)) {
+      const actual = derived[depKey];
       if (Array.isArray(expected)) {
         if (!expected.includes(actual)) return false;
       } else if (actual !== expected) {
@@ -51,6 +64,7 @@ export function getVisibleQuestions(
   questions: readonly QuestionDto[],
   answers: Record<string, unknown>,
   demographics: { sex_at_birth?: string; age?: number },
+  prepopulatedKeys?: ReadonlySet<string>,
 ): QuestionDto[] {
-  return questions.filter((q) => isQuestionVisible(q, answers, demographics));
+  return questions.filter((q) => isQuestionVisible(q, answers, demographics, prepopulatedKeys));
 }
