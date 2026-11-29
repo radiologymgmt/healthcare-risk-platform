@@ -23,6 +23,7 @@ import {
   FAMILY_RELATIVE_OPTIONS,
   REVIEW_WITH_CLINICIAN_VALUE,
   deriveCancerAndPedigreeAnswers,
+  evaluateQuestionVisibility,
   isReviewWithClinicianValue,
 } from "@healthcare/shared-contracts";
 
@@ -123,22 +124,7 @@ function isMobileQuestionVisible(
   mergedAnswers: Record<string, unknown>,
   prepopKeys: ReadonlySet<string>,
 ): boolean {
-  const cond = q.display_conditions ?? {};
-  if (cond.auto_derived_from_parent === true) return false;
-  if (q.data_source === "EHR_LAB" && !prepopKeys.has(q.question_key)) return false;
-
-  if (cond.depends_on && typeof cond.depends_on === "object") {
-    const derived = deriveCancerAndPedigreeAnswers(mergedAnswers);
-    for (const [depKey, expected] of Object.entries(cond.depends_on as Record<string, unknown>)) {
-      const actual = derived[depKey];
-      if (Array.isArray(expected)) {
-        if (!expected.includes(actual)) return false;
-      } else if (actual !== expected) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return evaluateQuestionVisibility(q, mergedAnswers, undefined, prepopKeys);
 }
 
 export function MagicLinkReview({ token }: { token: string }) {

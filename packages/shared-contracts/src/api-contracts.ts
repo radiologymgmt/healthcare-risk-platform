@@ -22,6 +22,9 @@ export const DisplayConditionsSchema = z
     min_age: z.number().int().min(0).max(130).optional(),
     max_age: z.number().int().min(0).max(130).optional(),
     depends_on: z.record(z.unknown()).optional(),
+    depends_on_any: z.array(z.record(z.unknown())).optional(),
+    suppress_when: z.record(z.unknown()).optional(),
+    auto_derived_from_parent: z.boolean().optional(),
   })
   .passthrough();
 

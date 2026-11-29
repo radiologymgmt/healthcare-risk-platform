@@ -216,5 +216,110 @@ export function deriveCancerAndPedigreeAnswers(
     if (hasProstateFamily) out.has_prostate_cancer_family_history = true;
   }
 
+  // 3. Cross-Assessment Reuse: Alcohol Consumption (Demographics <-> Gastroenterology AUDIT-C)
+  if (rawAnswers.consumes_alcohol === false && out.alcohol_drinks_per_week === undefined) {
+    out.alcohol_drinks_per_week = 0;
+  } else if (
+    rawAnswers.consumes_alcohol === undefined &&
+    typeof rawAnswers.alcohol_drinks_per_week === "number" &&
+    Number.isFinite(rawAnswers.alcohol_drinks_per_week)
+  ) {
+    out.consumes_alcohol = rawAnswers.alcohol_drinks_per_week > 0;
+  }
+
+  // 4. Cross-Assessment Reuse: Recent TIA (Acute) -> Prior Stroke/TIA (Cardio CHA2DS2-VASc, HAS-BLED, Carotid)
+  if (
+    rawAnswers.has_transient_neuro_symptoms === true &&
+    out.has_prior_stroke_or_tia === undefined
+  ) {
+    out.has_prior_stroke_or_tia = true;
+  }
+
   return out;
+}
+
+function matchesConditionMap(
+  condMap: Record<string, unknown>,
+  derived: Record<string, unknown>,
+): boolean {
+  for (const [depKey, expected] of Object.entries(condMap)) {
+    const actual = derived[depKey];
+    if (Array.isArray(expected)) {
+      if (!expected.includes(actual)) return false;
+    } else if (actual !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface VisibilityCheckQuestion {
+  question_key: string;
+  data_source: string;
+  display_conditions?: Record<string, unknown> | null;
+}
+
+/**
+ * Unified patient-facing visibility evaluator used identically across Patient Web and Mobile PWA.
+ * Enforces auto-derived suppression, EHR_LAB omission unless pre-populated, demographic bounds,
+ * AND-gates (`depends_on`), OR-gates (`depends_on_any`), and cross-assessment `suppress_when`.
+ */
+export function evaluateQuestionVisibility(
+  question: VisibilityCheckQuestion,
+  answers: Record<string, unknown>,
+  demographics?: { sex_at_birth?: string; age?: number },
+  prepopulatedKeys?: ReadonlySet<string>,
+): boolean {
+  const cond = (question.display_conditions ?? {}) as Record<string, unknown>;
+
+  if (cond.auto_derived_from_parent === true) {
+    return false;
+  }
+
+  if (question.data_source === "EHR_LAB" && !prepopulatedKeys?.has(question.question_key)) {
+    return false;
+  }
+
+  if (demographics?.sex_at_birth && cond.sex_at_birth !== undefined) {
+    const allowed = Array.isArray(cond.sex_at_birth) ? cond.sex_at_birth : [cond.sex_at_birth];
+    if (!allowed.includes(demographics.sex_at_birth)) return false;
+  }
+
+  if (demographics?.age !== undefined) {
+    if (typeof cond.min_age === "number" && demographics.age < cond.min_age) return false;
+    if (typeof cond.max_age === "number" && demographics.age > cond.max_age) return false;
+  }
+
+  const needsDerived =
+    (cond.depends_on && typeof cond.depends_on === "object") ||
+    Array.isArray(cond.depends_on_any) ||
+    (cond.suppress_when && typeof cond.suppress_when === "object");
+
+  if (!needsDerived) return true;
+
+  const derived = deriveCancerAndPedigreeAnswers(answers);
+
+  if (cond.suppress_when && typeof cond.suppress_when === "object") {
+    if (matchesConditionMap(cond.suppress_when as Record<string, unknown>, derived)) {
+      return false;
+    }
+  }
+
+  if (cond.depends_on && typeof cond.depends_on === "object") {
+    if (!matchesConditionMap(cond.depends_on as Record<string, unknown>, derived)) {
+      return false;
+    }
+  }
+
+  if (Array.isArray(cond.depends_on_any) && cond.depends_on_any.length > 0) {
+    const anyMatched = cond.depends_on_any.some(
+      (clause) =>
+        clause &&
+        typeof clause === "object" &&
+        matchesConditionMap(clause as Record<string, unknown>, derived),
+    );
+    if (!anyMatched) return false;
+  }
+
+  return true;
 }

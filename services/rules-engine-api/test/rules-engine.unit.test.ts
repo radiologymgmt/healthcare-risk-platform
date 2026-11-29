@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { SEED_CLINICAL_RULES } from "@healthcare/database";
+import { SEED_CLINICAL_RULES, SEED_QUESTIONS } from "@healthcare/database";
+import { evaluateQuestionVisibility } from "@healthcare/shared-contracts";
 import { computeDerivedMetrics } from "../src/derived-metrics.js";
 import { evaluateClinicalRules, type ClinicalRuleRecord } from "../src/evaluator.js";
 
@@ -366,5 +367,109 @@ describe("Rules Engine Unit Tests (Synthetic Patient Profiles)", () => {
     );
     expect(untriggered).toEqual([]);
     expect(allTriggered.size).toBe(69);
+  });
+
+  it("Enforces all 12 cross-assessment knockout gates and visibility optimizations without altering clinical rule results", () => {
+    const byKey = new Map(SEED_QUESTIONS.map((q) => [q.question_key, q]));
+    const isVisible = (
+      key: string,
+      answers: Record<string, unknown>,
+      demo: { sex_at_birth: "Female" | "Male"; age: number },
+    ) => {
+      const q = byKey.get(key);
+      expect(q, `Missing seeded question ${key}`).toBeDefined();
+      return evaluateQuestionVisibility(q!, answers, demo);
+    };
+
+    // 1. Healthy 48yo Female with No to knockout gates skips all 12 gated/redundant questions
+    const healthyFemale = { sex_at_birth: "Female" as const, age: 48 };
+    const noGateAnswers = {
+      smoking_status: "never",
+      consumes_alcohol: false,
+      has_acute_headache_now: false,
+      has_acute_tearing_chest_back_pain: false,
+      has_acute_leg_swelling_or_dyspnea: false,
+      has_atrial_fibrillation: false,
+      has_hcm_diagnosis_or_family_scd: false,
+      has_hf_symptoms_shortness_breath_swelling: false,
+    };
+
+    expect(isVisible("alcohol_drinks_per_week", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("audit_c_frequency_score", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("asbestos_exposure_years", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_thunderclap_headache", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_headache_new_onset_over_50", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_high_risk_aortic_condition", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_recent_immobilization_or_surgery", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_prior_dvt_or_pe", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("uses_nsaid_or_antiplatelet", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_prior_major_bleeding", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_unexplained_syncope", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_heart_failure", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("is_postmenopausal", noGateAnswers, healthyFemale)).toBe(false);
+    expect(isVisible("has_family_history_aaa", noGateAnswers, healthyFemale)).toBe(false); // min_age 65
+    expect(isVisible("fall_count_past_12_months", noGateAnswers, healthyFemale)).toBe(false); // min_age 50
+
+    // 2. Answering Yes to each gate reveals only the relevant follow-ups
+    const seniorMale = { sex_at_birth: "Male" as const, age: 66 };
+    expect(isVisible("has_family_history_aaa", {}, seniorMale)).toBe(true);
+    expect(isVisible("fall_count_past_12_months", {}, seniorMale)).toBe(true);
+    expect(isVisible("shim_erectile_score", { has_erectile_dysfunction_concerns: false }, seniorMale)).toBe(false);
+    expect(isVisible("shim_erectile_score", { has_erectile_dysfunction_concerns: true }, seniorMale)).toBe(true);
+    expect(isVisible("uses_nsaid_or_antiplatelet", { has_atrial_fibrillation: true }, seniorMale)).toBe(true);
+    expect(isVisible("has_heart_failure", { has_atrial_fibrillation: true }, seniorMale)).toBe(true);
+    expect(isVisible("has_heart_failure", { has_hf_symptoms_shortness_breath_swelling: true }, seniorMale)).toBe(true);
+    expect(isVisible("asbestos_exposure_years", { smoking_status: "former" }, seniorMale)).toBe(true);
+    expect(
+      isVisible(
+        "asbestos_exposure_years",
+        { has_any_personal_cancer_history: true, personal_cancer_types_selected: ["melanoma_mesothelioma"] },
+        healthyFemale,
+      ),
+    ).toBe(true);
+    expect(isVisible("has_headache_new_onset_over_50", { has_acute_headache_now: true }, healthyFemale)).toBe(false);
+    expect(isVisible("has_headache_new_onset_over_50", { has_acute_headache_now: true }, seniorMale)).toBe(true);
+
+    // 3. Cross-assessment reuse: Recent TIA suppresses duplicate prior stroke/TIA question & yields identical rule evaluation
+    expect(isVisible("has_prior_stroke_or_tia", { has_transient_neuro_symptoms: true }, seniorMale)).toBe(false);
+    expect(isVisible("has_prior_stroke_or_tia", { has_transient_neuro_symptoms: false }, seniorMale)).toBe(true);
+
+    const tiaPatient = { dob: "1960-01-01", sex_at_birth: "Male" as const };
+    const withoutDuplicateStroke = evaluateClinicalRules(
+      tiaPatient,
+      {
+        has_transient_neuro_symptoms: true,
+        tia_unilateral_weakness: true,
+        tia_duration_minutes: 65,
+        has_atrial_fibrillation: true,
+        has_vascular_disease: true,
+        consumes_alcohol: false,
+      },
+      ALL_54_RULES,
+      REF_DATE,
+    );
+    const withExplicitStrokeAndZeroAlcohol = evaluateClinicalRules(
+      tiaPatient,
+      {
+        has_transient_neuro_symptoms: true,
+        tia_unilateral_weakness: true,
+        tia_duration_minutes: 65,
+        has_atrial_fibrillation: true,
+        has_vascular_disease: true,
+        has_prior_stroke_or_tia: true,
+        alcohol_drinks_per_week: 0,
+      },
+      ALL_54_RULES,
+      REF_DATE,
+    );
+
+    expect(triggeredCodes(withoutDuplicateStroke)).toEqual(
+      triggeredCodes(withExplicitStrokeAndZeroAlcohol),
+    );
+    expect(triggeredCodes(withoutDuplicateStroke)).toContain("CHA2DS2_VASC");
+    expect(triggeredCodes(withoutDuplicateStroke)).toContain("SVS_CAROTID_STENOSIS");
+    expect(withoutDuplicateStroke.derived_metrics.cha2ds2_vasc_score).toBe(
+      withExplicitStrokeAndZeroAlcohol.derived_metrics.cha2ds2_vasc_score,
+    );
   });
 });
