@@ -17,6 +17,7 @@
     "express": "^4.21.2",
     "json-logic-js": "^2.0.5",
     "pg": "^8.14.1",
+    "unpdf": "^2.2.3",
     "zod": "^3.24.2"
   },
   "devDependencies": {

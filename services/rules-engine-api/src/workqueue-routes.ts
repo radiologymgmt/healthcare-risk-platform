@@ -13,6 +13,7 @@ import { writeAuditLog } from "./audit.js";
 import { requireRole, type AuthenticatedRequest } from "./rbac.js";
 import { isDemoModeEnabled } from "./demo-mode.js";
 import { registerWorkqueueClinicalRoutes } from "./workqueue-clinical-routes.js";
+import { registerWorkqueueIngestionRoutes } from "./ingestion-routes.js";
 
 const UuidSchema = z.string().uuid();
 
@@ -129,6 +130,18 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
           p.sex_at_birth,
           p.phone,
           p.email,
+          p.address,
+          p.height_display,
+          p.weight_display,
+          p.bmi,
+          p.family_history_summary,
+          p.surgical_history,
+          p.medical_history,
+          p.medications,
+          p.allergies,
+          p.genetics_summary,
+          p.vitals_latest_json,
+          p.risk_scores_json,
           p.insurance_status,
           s.channel AS session_channel,
           s.rules_version_snapshot
@@ -153,7 +166,7 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
       const sessionIds = filteredRows.map((r) => r.session_id as string);
       const patientIds = Array.from(new Set(filteredRows.map((r) => r.patient_id as string)));
 
-      const [pathwaysRes, responsesRes, docsRes, apptsRes] =
+      const [pathwaysRes, responsesRes, docsRes, apptsRes, labsRes, analytesRes] =
         sessionIds.length > 0
           ? await Promise.all([
               pool.query(
@@ -222,6 +235,20 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
                   patient_id,
                   source_type,
                   document_category,
+                  file_name,
+                  modality,
+                  title,
+                  laterality,
+                  facility,
+                  clinician,
+                  accession_number,
+                  birads,
+                  breast_density,
+                  is_abnormal,
+                  indication,
+                  findings,
+                  recommendation,
+                  structured_data_json,
                   gcs_uri,
                   extracted_text,
                   parsed_status,
@@ -229,7 +256,7 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
                   created_at
                 FROM clinical_documents
                 WHERE patient_id = ANY($1::uuid[])
-                ORDER BY created_at DESC
+                ORDER BY document_date DESC NULLS LAST, created_at DESC
                 `,
                 [patientIds],
               ),
@@ -250,8 +277,53 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
                 `,
                 [patientIds],
               ),
+              pool.query(
+                `
+                SELECT
+                  id,
+                  patient_id,
+                  collection_date::text AS collection_date,
+                  collection_display,
+                  report_date::text AS report_date,
+                  report_display,
+                  panel_name,
+                  specimen_source,
+                  accession_or_case_id,
+                  ordering_provider,
+                  performing_lab,
+                  overall_status,
+                  is_abnormal,
+                  summary_text,
+                  recommendations,
+                  created_at
+                FROM lab_results
+                WHERE patient_id = ANY($1::uuid[])
+                ORDER BY collection_date DESC NULLS LAST, created_at DESC
+                `,
+                [patientIds],
+              ),
+              pool.query(
+                `
+                SELECT
+                  id,
+                  lab_result_id,
+                  patient_id,
+                  category_or_gene,
+                  analyte_name,
+                  result_value,
+                  units,
+                  reference_range,
+                  abnormal_flag,
+                  is_abnormal,
+                  notes
+                FROM lab_analytes
+                WHERE patient_id = ANY($1::uuid[])
+                ORDER BY is_abnormal DESC, analyte_name ASC
+                `,
+                [patientIds],
+              ),
             ])
-          : [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
+          : [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
 
       const items = filteredRows.map((row) => {
         const dobStr =
@@ -270,6 +342,12 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
           }));
         const documents = docsRes.rows.filter((d) => d.patient_id === row.patient_id);
         const appointments = apptsRes.rows.filter((a) => a.patient_id === row.patient_id);
+        const lab_results = labsRes.rows
+          .filter((l) => l.patient_id === row.patient_id)
+          .map((l) => ({
+            ...l,
+            analytes: analytesRes.rows.filter((a) => a.lab_result_id === l.id),
+          }));
 
         return {
           id: row.id,
@@ -292,11 +370,24 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
             sex_at_birth: row.sex_at_birth,
             phone: row.phone,
             email: row.email,
+            address: row.address ?? null,
+            height_display: row.height_display ?? null,
+            weight_display: row.weight_display ?? null,
+            bmi: row.bmi !== null && row.bmi !== undefined ? Number(row.bmi) : null,
+            family_history_summary: row.family_history_summary ?? null,
+            surgical_history: row.surgical_history ?? null,
+            medical_history: row.medical_history ?? null,
+            medications: row.medications ?? null,
+            allergies: row.allergies ?? null,
+            genetics_summary: row.genetics_summary ?? null,
+            vitals_latest_json: row.vitals_latest_json ?? {},
+            risk_scores_json: row.risk_scores_json ?? {},
             insurance_status: row.insurance_status ?? {},
           },
           triggered_pathways: pathways,
           responses,
           documents,
+          lab_results,
           appointments,
         };
       });
@@ -916,6 +1007,9 @@ export function createWorkqueueRouter(pool: Pool, logger: HipaaLogger): Router {
 
   // Provider Clinical Power Tools: Calendar Reschedule/Cancel, Clinician Answer Corrections, Individual Assessment Runner & Clinical PDFs
   registerWorkqueueClinicalRoutes(router, pool, logger);
+
+  // Portable Clinical, Radiology, Lab & HL7 v2.x Ingestion Engine
+  registerWorkqueueIngestionRoutes(router, pool, logger);
 
   return router;
 }

@@ -15,6 +15,8 @@ import { createAdminRouter } from "./admin-routes.js";
 import { createDemoAuthRouter } from "./demo-auth-routes.js";
 import { createPatientAndMagicLinkRouter } from "./patient-routes.js";
 import { createWorkqueueRouter } from "./workqueue-routes.js";
+import { executeHl7Ingestion } from "./ingestion-routes.js";
+import { requireRole, type AuthenticatedRequest } from "./rbac.js";
 
 const UuidParamSchema = z.string().uuid();
 
@@ -101,7 +103,8 @@ export function createApp(
   logger: HipaaLogger = createHipaaLogger("rules-engine-api"),
 ): Express {
   const app = express();
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "15mb" }));
+  app.use(express.text({ type: ["text/plain", "application/hl7-v2"], limit: "5mb" }));
 
   // Healthcheck
   app.get("/health", async (_req: Request, res: Response, next: NextFunction) => {
@@ -556,6 +559,42 @@ export function createApp(
 
   // Mount RBAC-protected Admin Portal CRUD, Analytics & PDF API (/api/v1/admin/*)
   app.use("/api/v1/admin", createAdminRouter(pool, logger));
+
+  // Real-time HL7 v2.x Webhook (SIU, ORM, ORU^R01) with MSH-10 idempotency & HL7 ACK
+  app.post(
+    "/api/v1/ingestion/hl7",
+    requireRole(["PROVIDER", "ADMIN", "SYSTEM"], pool, logger),
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const rawHl7 =
+          typeof req.body === "string"
+            ? req.body
+            : typeof req.body?.raw_hl7 === "string"
+              ? req.body.raw_hl7
+              : "";
+        if (!rawHl7.trim()) {
+          res.status(400).json({ error: "Empty HL7 payload" });
+          return;
+        }
+        const sourceLabel =
+          typeof req.body?.source_label === "string" ? req.body.source_label : "HL7_WEBHOOK";
+        const result = await executeHl7Ingestion(pool, {
+          rawHl7,
+          sourceLabel,
+          actorId: req.actor!.actor_id,
+          actorRole: req.actor!.actor_role,
+          ipAddress: extractClientIp(req),
+        });
+        if (req.headers.accept?.includes("application/hl7-v2")) {
+          res.status(result.ok ? 200 : 422).type("application/hl7-v2").send(result.ack_message);
+          return;
+        }
+        res.status(result.ok ? 200 : 422).json(result);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   // HIPAA-safe error handler (never echoes PHI or raw SQL details)
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

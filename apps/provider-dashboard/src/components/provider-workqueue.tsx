@@ -14,6 +14,7 @@ import {
   Download,
   Edit3,
   FileSearch,
+  FlaskConical,
   ListTodo,
   Mail,
   Phone,
@@ -21,9 +22,11 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Upload,
   XCircle,
 } from "lucide-react";
 import { IndividualAssessmentModal } from "./individual-assessment-modal";
+import { DocumentIngestionPanel } from "./document-ingestion-panel";
 
 type WorkqueuePriority = "HIGH" | "STANDARD";
 type WorkqueueStatus =
@@ -114,10 +117,48 @@ interface ClinicalDocItem {
   id: string;
   source_type: string;
   document_category: string;
+  file_name?: string | null;
+  modality?: string | null;
+  title?: string | null;
+  laterality?: string | null;
+  facility?: string | null;
+  clinician?: string | null;
+  accession_number?: string | null;
+  birads?: string | null;
+  breast_density?: string | null;
+  is_abnormal?: boolean;
+  indication?: string | null;
+  findings?: string | null;
+  recommendation?: string | null;
   gcs_uri: string;
   extracted_text: string | null;
   parsed_status: string;
   document_date: string | null;
+}
+
+interface LabAnalyteItem {
+  id: string;
+  category_or_gene: string | null;
+  analyte_name: string;
+  result_value: string;
+  units: string | null;
+  reference_range: string | null;
+  abnormal_flag: string;
+  is_abnormal: boolean;
+  notes: string | null;
+}
+
+interface LabResultItem {
+  id: string;
+  collection_date: string | null;
+  collection_display: string | null;
+  panel_name: string;
+  specimen_source: string | null;
+  performing_lab: string | null;
+  overall_status: string;
+  is_abnormal: boolean;
+  summary_text: string | null;
+  analytes: LabAnalyteItem[];
 }
 
 interface PatientAppointment {
@@ -158,6 +199,17 @@ interface WorkqueueItem {
     sex_at_birth: string | null;
     phone?: string | null;
     email?: string | null;
+    address?: string | null;
+    height_display?: string | null;
+    weight_display?: string | null;
+    bmi?: number | null;
+    family_history_summary?: string | null;
+    surgical_history?: string | null;
+    medical_history?: string | null;
+    medications?: string | null;
+    allergies?: string | null;
+    genetics_summary?: string | null;
+    vitals_latest_json?: { bp?: string; hr?: string; temp?: string; spo2?: string } | null;
     insurance_status: {
       eligible?: boolean;
       coverage_status?: string;
@@ -168,6 +220,7 @@ interface WorkqueueItem {
   triggered_pathways: TriggeredPathwayItem[];
   responses: ProvenanceResponseItem[];
   documents: ClinicalDocItem[];
+  lab_results?: LabResultItem[];
   appointments?: PatientAppointment[];
 }
 
@@ -225,7 +278,11 @@ export function ProviderWorkqueue({
   providerRole: string;
   isDemoMode?: boolean;
 }) {
-  const [activeTab, setActiveTab] = useState<"workqueue" | "calendar">("workqueue");
+  const [activeTab, setActiveTab] = useState<"workqueue" | "calendar" | "ingest">("workqueue");
+  const [ingestMode, setIngestMode] = useState<"create_or_match" | "attach_to_patient">(
+    "create_or_match",
+  );
+  const [ingestTargetPatientId, setIngestTargetPatientId] = useState<string | null>(null);
   const [items, setItems] = useState<WorkqueueItem[]>([]);
   const [appointments, setAppointments] = useState<CalendarAppointment[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -643,6 +700,23 @@ export function ProviderWorkqueue({
                 <Calendar className="h-3.5 w-3.5 shrink-0" />
                 Patient Visits &amp; Calendar ({appointments.length})
               </button>
+              <button
+                id="provider-nav-ingest-btn"
+                type="button"
+                onClick={() => {
+                  setIngestMode("create_or_match");
+                  setIngestTargetPatientId(null);
+                  setActiveTab("ingest");
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === "ingest"
+                    ? "bg-[var(--teal)] text-white shadow-xs"
+                    : "text-[var(--teal-dark)] hover:bg-[var(--teal-soft)]/70"
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0" />
+                Upload Docs &amp; HL7
+              </button>
             </nav>
 
             {/* Mobile Refresh Button (Row 1 right) */}
@@ -656,27 +730,27 @@ export function ProviderWorkqueue({
             </button>
           </div>
 
-          {/* Mobile 2-column full-width tab switcher (Row 2) */}
+          {/* Mobile 3-column full-width tab switcher (Row 2) */}
           <nav
             aria-label="Mobile Provider views"
-            className="grid grid-cols-2 md:hidden gap-1.5 bg-[var(--bg)] p-1 rounded-xl border border-[var(--border)] w-full"
+            className="grid grid-cols-3 md:hidden gap-1.5 bg-[var(--bg)] p-1 rounded-xl border border-[var(--border)] w-full"
           >
             <button
               type="button"
               onClick={() => setActiveTab("workqueue")}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 min-h-[40px] rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1 px-2 py-2.5 min-h-[40px] rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
                 activeTab === "workqueue"
                   ? "bg-[var(--navy)] text-white shadow-xs"
                   : "text-[var(--muted)] hover:text-[var(--navy)]"
               }`}
             >
               <ListTodo className="h-3.5 w-3.5 shrink-0" />
-              <span>Workqueue ({items.length})</span>
+              <span>Queue ({items.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab("calendar")}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 min-h-[40px] rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1 px-2 py-2.5 min-h-[40px] rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
                 activeTab === "calendar"
                   ? "bg-[var(--navy)] text-white shadow-xs"
                   : "text-[var(--muted)] hover:text-[var(--navy)]"
@@ -684,6 +758,22 @@ export function ProviderWorkqueue({
             >
               <Calendar className="h-3.5 w-3.5 shrink-0" />
               <span>Visits ({appointments.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIngestMode("create_or_match");
+                setIngestTargetPatientId(null);
+                setActiveTab("ingest");
+              }}
+              className={`inline-flex items-center justify-center gap-1 px-2 py-2.5 min-h-[40px] rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
+                activeTab === "ingest"
+                  ? "bg-[var(--teal)] text-white shadow-xs"
+                  : "text-[var(--teal-dark)] hover:text-[var(--navy)]"
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5 shrink-0" />
+              <span>Upload</span>
             </button>
           </nav>
 
@@ -714,7 +804,9 @@ export function ProviderWorkqueue({
         <h1 className="sr-only">
           {activeTab === "workqueue"
             ? "RadManagement LLC — Provider Clinical Imaging Workqueue"
-            : "RadManagement LLC — Patient Visits & Imaging Calendar"}
+            : activeTab === "calendar"
+              ? "RadManagement LLC — Patient Visits & Imaging Calendar"
+              : "RadManagement LLC — Clinical Document & HL7 v2.x Ingestion Engine"}
         </h1>
         {error && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2">
@@ -986,6 +1078,20 @@ export function ProviderWorkqueue({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          id="upload-docs-for-patient-btn"
+                          type="button"
+                          onClick={() => {
+                            setIngestMode("attach_to_patient");
+                            setIngestTargetPatientId(selected.patient.id);
+                            setActiveTab("ingest");
+                          }}
+                          className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-[var(--teal)] bg-[var(--teal-soft)]/70 hover:bg-[var(--teal-soft)] text-[var(--teal-dark)] text-xs font-semibold cursor-pointer"
+                          title="Upload PDF, Radiology, Lab, or HL7 documents directly into this patient's chart to pre-populate answers"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          Upload Docs / HL7
+                        </button>
                         <button
                           id="run-individual-assessment-btn"
                           type="button"
@@ -1479,6 +1585,141 @@ export function ProviderWorkqueue({
                         })}
                       </div>
 
+                      {(selected.patient.height_display ||
+                        selected.patient.weight_display ||
+                        selected.patient.family_history_summary ||
+                        selected.patient.medical_history ||
+                        selected.patient.medications ||
+                        selected.patient.allergies) && (
+                        <div className="space-y-1.5 pt-3 border-t border-[var(--border)] text-xs">
+                          <h4 className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">
+                            Ingested Biometrics &amp; Clinical History
+                          </h4>
+                          <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/50 p-3 space-y-1 text-[11px] text-slate-700">
+                            {(selected.patient.height_display ||
+                              selected.patient.weight_display ||
+                              selected.patient.bmi) && (
+                              <p>
+                                <strong>Biometrics:</strong>{" "}
+                                {[
+                                  selected.patient.height_display &&
+                                    `Ht ${selected.patient.height_display}`,
+                                  selected.patient.weight_display &&
+                                    `Wt ${selected.patient.weight_display}`,
+                                  selected.patient.bmi && `BMI ${selected.patient.bmi}`,
+                                  selected.patient.vitals_latest_json?.bp &&
+                                    `BP ${selected.patient.vitals_latest_json.bp}`,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                            )}
+                            {selected.patient.family_history_summary && (
+                              <p>
+                                <strong>Family History:</strong>{" "}
+                                {selected.patient.family_history_summary}
+                              </p>
+                            )}
+                            {selected.patient.medical_history && (
+                              <p>
+                                <strong>PMH:</strong> {selected.patient.medical_history}
+                              </p>
+                            )}
+                            {selected.patient.surgical_history && (
+                              <p>
+                                <strong>PSH:</strong> {selected.patient.surgical_history}
+                              </p>
+                            )}
+                            {selected.patient.medications && (
+                              <p>
+                                <strong>Medications:</strong> {selected.patient.medications}
+                              </p>
+                            )}
+                            {selected.patient.allergies && (
+                              <p>
+                                <strong>Allergies:</strong> {selected.patient.allergies}
+                              </p>
+                            )}
+                            {selected.patient.genetics_summary && (
+                              <p>
+                                <strong>Genetics:</strong> {selected.patient.genetics_summary}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {selected.lab_results && selected.lab_results.length > 0 && (
+                        <div className="space-y-2 pt-3 border-t border-[var(--border)]">
+                          <h4 className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)] flex items-center gap-1.5">
+                            <FlaskConical className="h-3.5 w-3.5 text-[var(--teal)]" />
+                            Ingested Laboratory &amp; Genetic Panels ({selected.lab_results.length})
+                          </h4>
+                          {selected.lab_results.map((lab) => (
+                            <div
+                              key={lab.id}
+                              className="rounded-lg border border-[var(--border)] overflow-hidden text-xs"
+                            >
+                              <div className="px-3 py-2 bg-[var(--bg)]/70 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-[var(--navy)]">
+                                  {lab.panel_name}
+                                  {lab.collection_display ? ` (${lab.collection_display})` : ""}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    lab.is_abnormal
+                                      ? "bg-rose-100 text-rose-900"
+                                      : "bg-emerald-100 text-emerald-900"
+                                  }`}
+                                >
+                                  {lab.overall_status}
+                                </span>
+                              </div>
+                              {lab.analytes.length > 0 && (
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-[11px] text-left border-collapse">
+                                    <thead>
+                                      <tr className="bg-slate-50 border-b border-[var(--border)] text-[var(--navy)]">
+                                        <th className="py-1 px-2.5 font-bold">Analyte</th>
+                                        <th className="py-1 px-2.5 font-bold">Result</th>
+                                        <th className="py-1 px-2.5 font-bold">Ref</th>
+                                        <th className="py-1 px-2.5 font-bold">Flag</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[var(--border)]">
+                                      {lab.analytes.map((a) => (
+                                        <tr key={a.id}>
+                                          <td className="py-1 px-2.5 font-medium text-[var(--navy)]">
+                                            {a.analyte_name}
+                                          </td>
+                                          <td className="py-1 px-2.5 font-mono">
+                                            {a.result_value} {a.units ?? ""}
+                                          </td>
+                                          <td className="py-1 px-2.5 text-[var(--muted)]">
+                                            {a.reference_range ?? "—"}
+                                          </td>
+                                          <td className="py-1 px-2.5">
+                                            <span
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                                a.is_abnormal
+                                                  ? "bg-rose-100 text-rose-900"
+                                                  : "bg-emerald-100 text-emerald-900"
+                                              }`}
+                                            >
+                                              {a.abnormal_flag}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
                       {selected.documents.length > 0 && (
                         <div className="space-y-2 pt-3 border-t border-[var(--border)]">
                           <h4 className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">
@@ -1493,17 +1734,50 @@ export function ProviderWorkqueue({
                                   : "border-[var(--border)] bg-[var(--bg)]/50"
                               }`}
                             >
-                              <div className="flex items-center justify-between text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                                 <span className="font-semibold text-[var(--navy)]">
-                                  {doc.document_category} ({doc.source_type})
+                                  {doc.title || `${doc.document_category} (${doc.source_type})`}
                                 </span>
-                                <span className="font-mono text-[10px] text-[var(--muted)]">
-                                  {doc.parsed_status}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {doc.modality && (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold">
+                                      {doc.modality}
+                                    </span>
+                                  )}
+                                  {doc.birads && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 text-[10px] font-bold">
+                                      {doc.birads}
+                                    </span>
+                                  )}
+                                  {doc.breast_density && (
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-semibold">
+                                      {doc.breast_density}
+                                    </span>
+                                  )}
+                                  {doc.is_abnormal && (
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-900 text-[10px] font-bold">
+                                      ABNORMAL
+                                    </span>
+                                  )}
+                                  <span className="font-mono text-[10px] text-[var(--muted)]">
+                                    {doc.parsed_status}
+                                  </span>
+                                </div>
                               </div>
-                              {doc.extracted_text && (
-                                <p className="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap">
-                                  {doc.extracted_text}
+                              {doc.findings ? (
+                                <p className="text-[11px] text-slate-700 leading-relaxed">
+                                  <strong>Findings:</strong> {doc.findings}
+                                </p>
+                              ) : (
+                                doc.extracted_text && (
+                                  <p className="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap">
+                                    {doc.extracted_text.slice(0, 500)}
+                                  </p>
+                                )
+                              )}
+                              {doc.recommendation && (
+                                <p className="text-[11px] text-[var(--navy)] leading-relaxed">
+                                  <strong>Impression / Plan:</strong> {doc.recommendation}
                                 </p>
                               )}
                             </div>
@@ -1516,6 +1790,31 @@ export function ProviderWorkqueue({
               )}
             </section>
           </div>
+        )}
+
+        {/* TAB 3: CLINICAL DOCUMENT & HL7 v2.x INGESTION ENGINE */}
+        {activeTab === "ingest" && (
+          <DocumentIngestionPanel
+            patients={items.map((it) => ({
+              id: it.patient.id,
+              workqueue_item_id: it.id,
+              mrn: it.patient.mrn,
+              first_name: it.patient.first_name,
+              last_name: it.patient.last_name,
+              dob: it.patient.dob,
+            }))}
+            initialMode={ingestMode}
+            initialPatientId={ingestTargetPatientId}
+            onIngested={async (newWqId) => {
+              await loadAll();
+              if (newWqId) setSelectedId(newWqId);
+              setToast("Clinical document ingested, chart pre-populated, and 69 risk models evaluated.");
+            }}
+            onOpenPatientInWorkqueue={(wqId) => {
+              setSelectedId(wqId);
+              setActiveTab("workqueue");
+            }}
+          />
         )}
 
         {/* TAB 2: PATIENT VISITS & CALENDAR VIEW */}
