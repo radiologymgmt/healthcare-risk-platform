@@ -674,12 +674,12 @@ export function ProviderWorkqueue({
             <div className="hidden md:block h-7 w-px bg-[var(--border)] shrink-0" />
             <nav
               aria-label="Provider views"
-              className="hidden md:flex items-center gap-1.5 bg-[var(--bg)] p-1 rounded-xl border border-[var(--border)]"
+              className="hidden md:flex items-center gap-1 bg-[var(--bg)] p-1 rounded-xl border border-[var(--border)] shrink-0"
             >
               <button
                 type="button"
                 onClick={() => setActiveTab("workqueue")}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === "workqueue"
                     ? "bg-[var(--navy)] text-white shadow-xs"
                     : "text-[var(--muted)] hover:text-[var(--navy)]"
@@ -691,14 +691,14 @@ export function ProviderWorkqueue({
               <button
                 type="button"
                 onClick={() => setActiveTab("calendar")}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === "calendar"
                     ? "bg-[var(--navy)] text-white shadow-xs"
                     : "text-[var(--muted)] hover:text-[var(--navy)]"
                 }`}
               >
                 <Calendar className="h-3.5 w-3.5 shrink-0" />
-                Patient Visits &amp; Calendar ({appointments.length})
+                Visits &amp; Calendar ({appointments.length})
               </button>
               <button
                 id="provider-nav-ingest-btn"
@@ -708,7 +708,7 @@ export function ProviderWorkqueue({
                   setIngestTargetPatientId(null);
                   setActiveTab("ingest");
                 }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === "ingest"
                     ? "bg-[var(--teal)] text-white shadow-xs"
                     : "text-[var(--teal-dark)] hover:bg-[var(--teal-soft)]/70"
@@ -778,20 +778,20 @@ export function ProviderWorkqueue({
           </nav>
 
           {/* Desktop Right Controls */}
-          <div className="hidden md:flex items-center gap-2.5 shrink-0">
+          <div className="hidden md:flex items-center gap-2 shrink-0">
             {highOpenCount > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900">
+              <span className="hidden xl:inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 whitespace-nowrap">
                 <AlertTriangle className="h-3.5 w-3.5 text-amber-700" />
-                {highOpenCount} High-Priority Active
+                {highOpenCount} High-Priority
               </span>
             )}
-            <span className="hidden lg:inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs font-mono text-[var(--navy)]">
+            <span className="hidden 2xl:inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs font-mono text-[var(--navy)] whitespace-nowrap">
               {providerId} ({providerRole})
             </span>
             <button
               type="button"
               onClick={() => void loadAll()}
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-[var(--navy)] hover:bg-slate-50 cursor-pointer"
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-[var(--navy)] hover:bg-slate-50 cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh
